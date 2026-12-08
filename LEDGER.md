@@ -1,0 +1,17 @@
+# TinkeringDao Labs — Public Disclosure Commitment Ledger
+
+This ledger records anonymized `SHA-3-512` cryptographic commitments of canonical advisory preimages (`canonical-json-v1`) on the date of private vendor disclosure.
+
+Vendor names, product identifiers, and technical details are omitted until coordinated publication. Once disclosed, each advisory preimage in `advisories/` can be independently verified against its Day-0 hash with:
+
+```bash
+python3 tools/td_cvd.py verify advisories/<TD-ADV-YYYY-NNN>.preimage.json --ledger-dir .
+```
+
+| Advisory ID | Commitment Date (UTC) | SHA-3-512 Commitment | Status | Published Advisory |
+| --- | --- | --- | --- | --- |
+| `TD-ADV-2026-001` | `2026-12-08` | `eb5377b7f73442ee8f24bedc5d405b94a1ad69d05880565f906d5e5c1491c03987def82bb7c1a4d528dbe1cd746ee391e2e3e3302645ef0ac51d30855e718f7c` | Disclosed Privately | — |
+| `TD-ADV-2026-002` | `2026-12-08` | `b4e38de45d9c677a988767802ac5cbaf166bc429a3c35b11c395681d3e38aba546aa20bc6fe1437b01a44079a9e7a14c4581b127c1de39c891b9e5ecdcf7a4e0` | Disclosed Privately | — |
+| `TD-ADV-2026-003` | `2026-12-08` | `75a8560c950562f6a91f5a9235d2c2e20247dc8d95ef5fff58e33e1c115f358edc7a1b716fbd08b80f8f50a06114a2d4e589e8871f5382b0a46a2587b5b4cb7e` | Disclosed Privately | — |
+| `TD-ADV-2026-004` | `2026-12-08` | `00149cbab735563919d52b4c392b602378a1ddc10c6e634e8c65bd07d31f8ac8b58e6c2e41d7818ca144a0930b9917cce7c03c8f3afe6d53d7cfaedfe9f67fb7` | Disclosed Privately | — |
+| `TD-ADV-2026-005` | `2026-12-08` | `4325b8751dfc334139ef510cef33241d840fa99585f0547c5b07cb54b014365891889737a150c75322989956f000a0f614652ede3a7d5bef3ecbecbe130a50f3` | Disclosed Privately | — |

@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.0",
+  "id": "TD-ADV-2026-001",
+  "title": "<Concise Vulnerability Title>",
+  "target": "<Vendor / Product / Repository>",
+  "affected_version": "<Tag / Commit SHA / Firmware Version>",
+  "artifact": {
+    "name": "<Binary filename or repository path>",
+    "sha256": "<64-lowercase-hex-sha256-of-artifact-or-commit-tarball>",
+    "commit_sha": "<optional-git-commit-sha>"
+  },
+  "component": "<Exact file:line, function, or MCU/binary offset>",
+  "tier": "Tier 1 — Security Vulnerability",
+  "cwe": "CWE-120",
+  "severity": "High",
+  "confidence": "Verified-Hardware",
+  "discovery_method": "Agentic-assisted analysis, verified by TinkeringDao Labs",
+  "reporter": "Vaisakhan Arackal Sanu — TinkeringDao Labs (@TinkeringDao)",
+  "disclosure_status": "Private Coordinated Disclosure (unconditional, no embargo pressure)",
+  "summary": "<2-3 sentences: what the bug is, where it lives, and why it matters in this threat model.>",
+  "root_cause": "<Exact file:line or disassembly offset and technical mechanism.>",
+  "reproduction": "<Minimal, deterministic reproduction steps or PoC payload.>",
+  "impact": "<Concrete, realistic impact within the device threat model.>",
+  "remediation_direction": [
+    "<High-level remediation bullet 1>",
+    "<High-level remediation bullet 2>"
+  ],
+  "timeline": [
+    {
+      "date": "2026-12-08",
+      "event": "Discovered and deterministically verified by TinkeringDao Labs"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tinkeringdao-cvd"
+version = "0.1.0"
+description = "TinkeringDao Labs Coordinated Vulnerability Disclosure (CVD) validation, SHA-3-512 commitment ledger, and advisory rendering CLI."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "Vaisakhan Arackal Sanu — TinkeringDao Labs" }
+]
+dependencies = []
+
+[project.scripts]
+td-cvd = "td_cvd:main"
+
+[tool.setuptools]
+package-dir = { "" = "tools" }
+py-modules = ["td_cvd"]

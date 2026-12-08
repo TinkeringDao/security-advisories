@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""TinkeringDao Labs Coordinated Vulnerability Disclosure (CVD) Toolkit.
+
+Single deep module providing:
+- `validate_advisory`: Anti-slop, deterministic proof, threat-model, and OPSEC validation.
+- `canonicalize_preimage` / `compute_commitment_hash`: Canonical JSON + SHA-3-512 hashing.
+- `record_commitment` / `verify_commitment`: Anonymized Day-0 ledger management & verification.
+- `render_bundle`: Vendor-ready Markdown report, canonical preimage, and email draft bundle.
+- `main`: Zero-dependency CLI (`validate`, `commit-hash`, `verify`, `render`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import html
+import json
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "1.0"
+PREIMAGE_FORMAT = "canonical-json-v1"
+HASH_ALGORITHM = "sha3_512"
+
+VALID_TIERS = (
+    "Tier 1 — Security Vulnerability",
+    "Tier 2 — Safety / Reliability Bug",
+    "Tier 3 — Architectural / Hardening Observation",
+)
+
+VALID_SEVERITIES = ("Critical", "High", "Medium", "Low", "Info")
+TIER3_ALLOWED_SEVERITIES = ("Low", "Info")
+
+VALID_CONFIDENCE = (
+    "Verified-Hardware",
+    "Verified-Emulation",
+    "Static-Confirmed",
+)
+
+DEFAULT_REPORTER = "Vaisakhan Arackal Sanu — TinkeringDao Labs (@TinkeringDao)"
+DEFAULT_DISCLOSURE_EMAIL = "hello@tinkeringdao.dev"
+
+_ID_RE = re.compile(r"^TD-ADV-[0-9]{4}-[0-9]{3}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_CWE_RE = re.compile(r"^CWE-[0-9]+$")
+_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_COMPONENT_LOCATOR_RE = re.compile(
+    r"(?:[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+(?::\d+)?|0x[0-9a-fA-F]{2,}|\b[A-Za-z_][A-Za-z0-9_]*\(\))"
+)
+_PLACEHOLDER_RE = re.compile(
+    r"(?:\b(?:TODO|TBD|FIXME|XXX|LOREM IPSUM)\b|<[A-Za-z0-9_ /.-]{3,}>)",
+    re.IGNORECASE,
+)
+_OPSEC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "RFC 1918 private IPv4 address",
+        re.compile(
+            r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+            r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+        ),
+    ),
+    (
+        "personal webmail address",
+        re.compile(
+            r"\b[A-Za-z0-9._%+-]+@(?:gmail|ymail|yahoo|hotmail|outlook|icloud)\.com\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "internal meta-file or trailer marker",
+        re.compile(r"(?:\b(?:AGENTS|CLAUDE)\.md\b|Co-Authored-By:)", re.IGNORECASE),
+    ),
+)
+
+REQUIRED_TEXT_FIELDS: tuple[tuple[str, int], ...] = (
+    ("title", 8),
+    ("target", 3),
+    ("affected_version", 1),
+    ("component", 3),
+    ("discovery_method", 5),
+    ("reporter", 5),
+    ("disclosure_status", 5),
+    ("summary", 20),
+    ("root_cause", 20),
+    ("reproduction", 20),
+    ("impact", 15),
+)
+
+
+@dataclass(frozen=True)
+class ValidationResult:
+    ok: bool
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _iter_string_values(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    if isinstance(obj, str):
+        found.append((prefix or "root", obj))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            sub = f"{prefix}.{k}" if prefix else str(k)
+            found.extend(_iter_string_values(v, sub))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            sub = f"{prefix}[{idx}]"
+            found.extend(_iter_string_values(item, sub))
+    return found
+
+
+def validate_advisory(advisory: dict[str, Any]) -> ValidationResult:
+    """Validate an advisory preimage against anti-slop, threat-model, and OPSEC gates."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not isinstance(advisory, dict):
+        return ValidationResult(ok=False, errors=["Advisory preimage must be a JSON object."])
+
+    if advisory.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"schema_version must be '{SCHEMA_VERSION}'.")
+
+    adv_id = advisory.get("id")
+    if not isinstance(adv_id, str) or not _ID_RE.match(adv_id):
+        errors.append("id must match TD-ADV-YYYY-NNN (e.g., TD-ADV-2026-001).")
+
+    for field_name, min_len in REQUIRED_TEXT_FIELDS:
+        val = advisory.get(field_name)
+        if not isinstance(val, str) or len(val.strip()) < min_len:
+            errors.append(f"{field_name} must be a non-empty string (at least {min_len} chars).")
+
+    component = advisory.get("component")
+    if isinstance(component, str) and not _COMPONENT_LOCATOR_RE.search(component):
+        errors.append(
+            "component must include a concrete locator (file:line, filename, symbol(), or 0x offset)."
+        )
+
+    artifact = advisory.get("artifact")
+    if not isinstance(artifact, dict):
+        errors.append("artifact must be an object containing 'name' and 'sha256'.")
+    else:
+        name = artifact.get("name")
+        sha256 = artifact.get("sha256")
+        commit_sha = artifact.get("commit_sha")
+        if not isinstance(name, str) or not name.strip():
+            errors.append("artifact.name must be a non-empty string.")
+        if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
+            errors.append("artifact.sha256 must be a 64-character lowercase hex SHA-256 digest.")
+        if commit_sha is not None and (
+            not isinstance(commit_sha, str) or not _COMMIT_SHA_RE.match(commit_sha)
+        ):
+            errors.append("artifact.commit_sha, when provided, must be 7-40 lowercase hex chars.")
+
+    tier = advisory.get("tier")
+    if tier not in VALID_TIERS:
+        errors.append(f"tier must be one of: {', '.join(VALID_TIERS)}.")
+
+    severity = advisory.get("severity")
+    if severity not in VALID_SEVERITIES:
+        errors.append(f"severity must be one of: {', '.join(VALID_SEVERITIES)}.")
+
+    if tier == "Tier 3 — Architectural / Hardening Observation" and severity not in TIER3_ALLOWED_SEVERITIES:
+        errors.append(
+            "Tier 3 — Architectural / Hardening Observation cannot be inflated above Low "
+            "(allowed severities: Info, Low)."
+        )
+
+    confidence = advisory.get("confidence")
+    if confidence not in VALID_CONFIDENCE:
+        errors.append(
+            f"confidence must be deterministic ({', '.join(VALID_CONFIDENCE)}); "
+            "speculative/unverified findings are rejected."
+        )
+
+    cwe = advisory.get("cwe")
+    if cwe is not None and (not isinstance(cwe, str) or not _CWE_RE.match(cwe)):
+        errors.append("cwe, when provided, must match CWE-<digits> (e.g., CWE-121).")
+
+    remediation = advisory.get("remediation_direction")
+    if (
+        not isinstance(remediation, list)
+        or not (1 <= len(remediation) <= 5)
+        or any(not isinstance(item, str) or len(item.strip()) < 10 for item in remediation)
+    ):
+        errors.append("remediation_direction must be a list of 1-5 concise strings (>= 10 chars each).")
+
+    timeline = advisory.get("timeline")
+    if not isinstance(timeline, list) or len(timeline) < 1:
+        errors.append("timeline must contain at least one {date, event} entry.")
+    else:
+        for idx, entry in enumerate(timeline):
+            if not isinstance(entry, dict):
+                errors.append(f"timeline[{idx}] must be an object with 'date' and 'event'.")
+                continue
+            d = entry.get("date")
+            ev = entry.get("event")
+            if not isinstance(d, str) or not _DATE_RE.match(d):
+                errors.append(f"timeline[{idx}].date must be YYYY-MM-DD.")
+            if not isinstance(ev, str) or len(ev.strip()) < 5:
+                errors.append(f"timeline[{idx}].event must be at least 5 characters.")
+
+    for path, text in _iter_string_values(advisory):
+        if _PLACEHOLDER_RE.search(text):
+            errors.append(f"{path} contains unresolved placeholder text.")
+        for label, pat in _OPSEC_PATTERNS:
+            if pat.search(text):
+                errors.append(f"OPSEC violation in {path}: detected {label}.")
+
+    if advisory.get("reporter") != DEFAULT_REPORTER:
+        warnings.append(f"reporter differs from default '{DEFAULT_REPORTER}'.")
+
+    return ValidationResult(ok=not errors, errors=errors, warnings=warnings)
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    id: str
+    date: str
+    sha3_512: str
+    status: str = "Disclosed Privately"
+    preimage_format: str = PREIMAGE_FORMAT
+    published_path: str | None = None
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    verified: bool
+    advisory_id: str
+    actual_hash: str
+    expected_hash: str | None = None
+    ledger_date: str | None = None
+    status: str | None = None
+    errors: list[str] = field(default_factory=list)
+
+
+def canonicalize_preimage(advisory: dict[str, Any]) -> bytes:
+    """Serialize an advisory dict into deterministic canonical UTF-8 JSON bytes."""
+    return json.dumps(
+        advisory,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def compute_commitment_hash(advisory: dict[str, Any]) -> str:
+    """Compute the lowercase hex SHA-3-512 commitment hash of the canonical preimage."""
+    return hashlib.sha3_512(canonicalize_preimage(advisory)).hexdigest()
+
+
+def _load_ledger_json(ledger_dir: Path) -> dict[str, Any]:
+    path = ledger_dir / "ledger.json"
+    if not path.exists():
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "hash_algorithm": HASH_ALGORITHM,
+            "preimage_format": PREIMAGE_FORMAT,
+            "entries": [],
+        }
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _render_ledger_markdown(entries: list[dict[str, Any]]) -> str:
+    lines = [
+        "# TinkeringDao Labs — Public Disclosure Commitment Ledger",
+        "",
+        "This ledger records anonymized `SHA-3-512` cryptographic commitments of canonical "
+        f"advisory preimages (`{PREIMAGE_FORMAT}`) on the date of private vendor disclosure.",
+        "",
+        "Vendor names, product identifiers, and technical details are omitted until coordinated "
+        "publication. Once disclosed, each advisory preimage in `advisories/` can be independently "
+        "verified against its Day-0 hash with:",
+        "",
+        "```bash",
+        "python3 tools/td_cvd.py verify advisories/<TD-ADV-YYYY-NNN>.preimage.json --ledger-dir .",
+        "```",
+        "",
+        "| Advisory ID | Commitment Date (UTC) | SHA-3-512 Commitment | Status | Published Advisory |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    if not entries:
+        lines.append("| *(No commitments recorded yet)* | — | — | — | — |")
+    else:
+        for item in entries:
+            pub = item.get("published_path")
+            pub_cell = f"[`{pub}`]({pub})" if pub else "—"
+            lines.append(
+                f"| `{item['id']}` | `{item['date']}` | `{item['sha3_512']}` | "
+                f"{item['status']} | {pub_cell} |"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def record_commitment(
+    advisory: dict[str, Any],
+    ledger_dir: Path,
+    *,
+    date: str | None = None,
+    status: str = "Disclosed Privately",
+    published_path: str | None = None,
+    allow_update: bool = False,
+) -> LedgerEntry:
+    """Validate advisory, compute SHA-3-512, and write anonymized entry to ledger.json + LEDGER.md."""
+    validation = validate_advisory(advisory)
+    if not validation.ok:
+        raise ValueError(f"Advisory failed validation gate: {'; '.join(validation.errors)}")
+
+    commit_date = date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if not _DATE_RE.match(commit_date):
+        raise ValueError(f"Commitment date must be YYYY-MM-DD, got: {commit_date!r}")
+
+    digest = compute_commitment_hash(advisory)
+    adv_id = str(advisory["id"])
+
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    ledger = _load_ledger_json(ledger_dir)
+    entries: list[dict[str, Any]] = list(ledger.get("entries", []))
+
+    existing_idx = next((i for i, e in enumerate(entries) if e.get("id") == adv_id), None)
+    entry = LedgerEntry(
+        id=adv_id,
+        date=commit_date,
+        sha3_512=digest,
+        status=status,
+        preimage_format=PREIMAGE_FORMAT,
+        published_path=published_path,
+    )
+
+    if existing_idx is not None:
+        if not allow_update:
+            raise ValueError(
+                f"Commitment for {adv_id} already exists in ledger. "
+                "Use allow_update=True (--update) only to update disclosure status."
+            )
+        recorded_hash = str(entries[existing_idx].get("sha3_512", ""))
+        if not hmac.compare_digest(recorded_hash, digest):
+            raise ValueError(
+                f"Refusing to mutate immutable SHA-3-512 hash for {adv_id}: "
+                "Day-0 commitment hashes cannot be altered."
+            )
+        entries[existing_idx] = asdict(entry)
+    else:
+        entries.append(asdict(entry))
+
+    entries.sort(key=lambda e: (e["date"], e["id"]))
+    ledger["entries"] = entries
+
+    (ledger_dir / "ledger.json").write_text(
+        json.dumps(ledger, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (ledger_dir / "LEDGER.md").write_text(
+        _render_ledger_markdown(entries),
+        encoding="utf-8",
+    )
+    return entry
+
+
+def verify_commitment(preimage_path: Path, ledger_dir: Path) -> VerificationResult:
+    """Verify a JSON advisory preimage against its Day-0 SHA-3-512 hash in ledger.json & LEDGER.md."""
+    advisory = json.loads(preimage_path.read_text(encoding="utf-8"))
+    adv_id = str(advisory.get("id", ""))
+    actual_hash = compute_commitment_hash(advisory)
+    errors: list[str] = []
+
+    ledger_json_path = ledger_dir / "ledger.json"
+    if not ledger_json_path.exists():
+        return VerificationResult(
+            verified=False,
+            advisory_id=adv_id,
+            actual_hash=actual_hash,
+            errors=[f"Ledger file not found: {ledger_json_path}"],
+        )
+
+    ledger = _load_ledger_json(ledger_dir)
+    match = next((e for e in ledger.get("entries", []) if e.get("id") == adv_id), None)
+    if match is None:
+        return VerificationResult(
+            verified=False,
+            advisory_id=adv_id,
+            actual_hash=actual_hash,
+            errors=[f"Advisory ID {adv_id!r} not found in ledger.json."],
+        )
+
+    expected_hash = str(match.get("sha3_512", ""))
+    if not hmac.compare_digest(expected_hash, actual_hash):
+        errors.append(
+            f"SHA-3-512 hash mismatch for {adv_id}: expected {expected_hash}, got {actual_hash}."
+        )
+
+    ledger_md_path = ledger_dir / "LEDGER.md"
+    if ledger_md_path.exists():
+        md_text = ledger_md_path.read_text(encoding="utf-8")
+        if expected_hash not in md_text or adv_id not in md_text:
+            errors.append(f"LEDGER.md is out of sync with ledger.json for {adv_id}.")
+    else:
+        errors.append(f"LEDGER.md not found in {ledger_dir}.")
+
+    return VerificationResult(
+        verified=not errors,
+        advisory_id=adv_id,
+        actual_hash=actual_hash,
+        expected_hash=expected_hash,
+        ledger_date=match.get("date"),
+        status=match.get("status"),
+        errors=errors,
+    )
+
+
+@dataclass(frozen=True)
+class RenderedBundle:
+    advisory_id: str
+    sha3_512: str
+    markdown_path: Path
+    preimage_path: Path
+    html_path: Path
+    email_draft_path: Path
+    pdf_path: Path | None = None
+
+
+def render_markdown(advisory: dict[str, Any], *, commitment_hash: str | None = None) -> str:
+    """Render a crisp 1-page vendor-ready TD-ADV-YYYY-NNN Markdown advisory."""
+    digest = commitment_hash or compute_commitment_hash(advisory)
+    artifact = advisory["artifact"]
+    artifact_meta = f"`{advisory['affected_version']}` / `{artifact['name']}` (`SHA-256: {artifact['sha256']}`"
+    if artifact.get("commit_sha"):
+        artifact_meta += f", `commit: {artifact['commit_sha']}`"
+    artifact_meta += ")"
+
+    category_line = f"`{advisory['tier']}`"
+    if advisory.get("cwe"):
+        category_line += f" | `{advisory['cwe']}`"
+
+    remediation_lines = "\n".join(f"- {item}" for item in advisory["remediation_direction"])
+    timeline_lines = "\n".join(
+        f"- `{entry['date']}`: {entry['event']}" for entry in advisory["timeline"]
+    )
+
+    return (
+        f"# {advisory['id']}: {advisory['title']}\n\n"
+        f"- **Target:** {advisory['target']}\n"
+        f"- **Affected Version / Artifact:** {artifact_meta}\n"
+        f"- **Component:** `{advisory['component']}`\n"
+        f"- **Category / CWE:** {category_line}\n"
+        f"- **Severity & Confidence:** `{advisory['severity']}` | `{advisory['confidence']}`\n"
+        f"- **Discovery Method:** {advisory['discovery_method']}\n"
+        f"- **Reporter / Credit:** {advisory['reporter']}\n"
+        f"- **Disclosure Status:** {advisory['disclosure_status']}\n"
+        f"- **Commitment Hash (`SHA-3-512`):** `{digest}`\n\n"
+        f"## Summary\n{advisory['summary']}\n\n"
+        f"## Root Cause\n{advisory['root_cause']}\n\n"
+        f"## Reproduction / Proof of Concept\n{advisory['reproduction']}\n\n"
+        f"## Impact\n{advisory['impact']}\n\n"
+        f"## Remediation Direction (High-Level)\n{remediation_lines}\n\n"
+        "*(Report-first disclosure: no unsolicited patch is attached; TinkeringDao Labs is "
+        "available to help verify fixes if requested.)*\n\n"
+        f"## Disclosure Timeline\n{timeline_lines}\n"
+    )
+
+
+def render_html(advisory: dict[str, Any], *, commitment_hash: str | None = None) -> str:
+    """Render a self-contained, print-ready HTML version of the advisory (for browser/PDF export)."""
+    digest = commitment_hash or compute_commitment_hash(advisory)
+    e = html.escape
+    artifact = advisory["artifact"]
+    commit_part = f" · commit <code>{e(artifact['commit_sha'])}</code>" if artifact.get("commit_sha") else ""
+    cwe_part = f" | <code>{e(advisory['cwe'])}</code>" if advisory.get("cwe") else ""
+    rem_items = "\n".join(f"      <li>{e(item)}</li>" for item in advisory["remediation_direction"])
+    tl_items = "\n".join(
+        f"      <li><code>{e(item['date'])}</code> — {e(item['event'])}</li>"
+        for item in advisory["timeline"]
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{e(advisory['id'])}: {e(advisory['title'])}</title>
+  <style>
+    @page {{ margin: 18mm; }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      color: #1c1917;
+      max-width: 820px;
+      margin: 2rem auto;
+      line-height: 1.55;
+      font-size: 14px;
+    }}
+    h1 {{ font-size: 20px; border-bottom: 2px solid #292524; padding-bottom: 0.4rem; }}
+    h2 {{ font-size: 15px; margin-top: 1.4rem; color: #292524; }}
+    table.meta {{ width: 100%; border-collapse: collapse; margin: 1rem 0; font-size: 13px; }}
+    table.meta th {{ text-align: left; width: 28%; padding: 5px 8px; background: #f5f5f4; border: 1px solid #d6d3d1; }}
+    table.meta td {{ padding: 5px 8px; border: 1px solid #d6d3d1; word-break: break-word; }}
+    code {{ font-family: "JetBrains Mono", ui-monospace, Menlo, monospace; font-size: 12px; background: #f5f5f4; padding: 1px 4px; border-radius: 3px; }}
+    pre {{ background: #f5f5f4; padding: 10px 12px; border-radius: 4px; overflow-x: auto; white-space: pre-wrap; }}
+    .note {{ color: #57534e; font-style: italic; font-size: 12.5px; }}
+  </style>
+</head>
+<body>
+  <h1>{e(advisory['id'])}: {e(advisory['title'])}</h1>
+  <table class="meta">
+    <tr><th>Target</th><td>{e(advisory['target'])}</td></tr>
+    <tr><th>Affected Version / Artifact</th><td><code>{e(advisory['affected_version'])}</code> / <code>{e(artifact['name'])}</code><br>SHA-256: <code>{e(artifact['sha256'])}</code>{commit_part}</td></tr>
+    <tr><th>Component</th><td><code>{e(advisory['component'])}</code></td></tr>
+    <tr><th>Category / CWE</th><td><code>{e(advisory['tier'])}</code>{cwe_part}</td></tr>
+    <tr><th>Severity &amp; Confidence</th><td><code>{e(advisory['severity'])}</code> | <code>{e(advisory['confidence'])}</code></td></tr>
+    <tr><th>Discovery Method</th><td>{e(advisory['discovery_method'])}</td></tr>
+    <tr><th>Reporter / Credit</th><td>{e(advisory['reporter'])}</td></tr>
+    <tr><th>Disclosure Status</th><td>{e(advisory['disclosure_status'])}</td></tr>
+    <tr><th>Commitment Hash (SHA-3-512)</th><td><code>{e(digest)}</code></td></tr>
+  </table>
+
+  <h2>Summary</h2>
+  <p>{e(advisory['summary'])}</p>
+
+  <h2>Root Cause</h2>
+  <p>{e(advisory['root_cause'])}</p>
+
+  <h2>Reproduction / Proof of Concept</h2>
+  <pre>{e(advisory['reproduction'])}</pre>
+
+  <h2>Impact</h2>
+  <p>{e(advisory['impact'])}</p>
+
+  <h2>Remediation Direction (High-Level)</h2>
+  <ul>
+{rem_items}
+  </ul>
+  <p class="note">Report-first disclosure: no unsolicited patch is attached; TinkeringDao Labs is available to help verify fixes if requested.</p>
+
+  <h2>Disclosure Timeline</h2>
+  <ul>
+{tl_items}
+  </ul>
+</body>
+</html>
+"""
+
+
+def render_email_draft(
+    advisory: dict[str, Any],
+    *,
+    commitment_hash: str | None = None,
+    vendor_contact: str | None = None,
+    vendor_name: str | None = None,
+) -> str:
+    """Render a local-only private disclosure email draft for human review before sending."""
+    digest = commitment_hash or compute_commitment_hash(advisory)
+    to_addr = vendor_contact or "<vendor-security-contact>"
+    greeting = f"Hi {vendor_name}," if vendor_name else "Hello,"
+
+    return (
+        "====================================================================\n"
+        "DRAFT ONLY — HUMAN REVIEW AND EXPLICIT APPROVAL REQUIRED BEFORE SEND\n"
+        "====================================================================\n"
+        f"From: Vaisakhan Arackal Sanu — TinkeringDao Labs <{DEFAULT_DISCLOSURE_EMAIL}>\n"
+        f"To: {to_addr}\n"
+        f"Subject: [{advisory['id']}] Private Security / Reliability Report: {advisory['title']}\n"
+        f"Attachments: {advisory['id']}.md (and optional {advisory['id']}.html)\n"
+        "--------------------------------------------------------------------\n\n"
+        f"{greeting}\n\n"
+        f"During an evaluation of {advisory['target']} ({advisory['affected_version']}), "
+        "TinkeringDao Labs identified and deterministically verified the following finding:\n\n"
+        f"- Advisory ID: {advisory['id']}\n"
+        f"- Title: {advisory['title']}\n"
+        f"- Classification: {advisory['tier']} | {advisory['severity']} ({advisory['confidence']})\n"
+        f"- Component: {advisory['component']}\n\n"
+        "Summary:\n"
+        f"{advisory['summary']}\n\n"
+        "This report is shared privately and unconditionally out of courtesy for your engineering "
+        "team to triage against your intended threat model. We have not attached unsolicited "
+        "patches, and credit or partnership is never a condition of sharing. We are happy to "
+        "help verify a fix or coordinate public documentation once you have reviewed it.\n\n"
+        "For transparency and timestamping without disclosing any vendor or technical details "
+        "prematurely, we record an anonymized SHA-3-512 commitment hash of the canonical report "
+        "preimage in our public ledger (github.com/TinkeringDao/security-advisories):\n"
+        f"SHA-3-512: {digest}\n\n"
+        "If you choose to publish a GitHub Security Advisory (GHSA) or release note after triage, "
+        "our handle is @TinkeringDao. Please let us know if you would like any additional "
+        "reproduction artifacts or if you prefer us to open a public issue once addressed.\n\n"
+        "Best regards,\n"
+        "Vaisakhan Arackal Sanu\n"
+        f"TinkeringDao Labs ({DEFAULT_DISCLOSURE_EMAIL})\n"
+    )
+
+
+def _try_export_pdf(html_path: Path, pdf_path: Path) -> Path | None:
+    if shutil.which("weasyprint"):
+        res = subprocess.run(
+            ["weasyprint", str(html_path), str(pdf_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and pdf_path.exists():
+            return pdf_path
+    if shutil.which("cupsfilter"):
+        with pdf_path.open("wb") as out:
+            res = subprocess.run(
+                ["cupsfilter", "-m", "application/pdf", str(html_path)],
+                stdout=out,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if res.returncode == 0 and pdf_path.exists() and pdf_path.stat().st_size > 0:
+            return pdf_path
+        pdf_path.unlink(missing_ok=True)
+    return None
+
+
+def render_bundle(
+    advisory: dict[str, Any],
+    out_dir: Path,
+    *,
+    vendor_contact: str | None = None,
+    vendor_name: str | None = None,
+    generate_pdf: bool = False,
+) -> RenderedBundle:
+    """Validate advisory and write Markdown, canonical preimage JSON, HTML, and email draft."""
+    validation = validate_advisory(advisory)
+    if not validation.ok:
+        raise ValueError(f"Advisory failed validation gate: {'; '.join(validation.errors)}")
+
+    digest = compute_commitment_hash(advisory)
+    adv_id = str(advisory["id"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    markdown_path = out_dir / f"{adv_id}.md"
+    preimage_path = out_dir / f"{adv_id}.preimage.json"
+    html_path = out_dir / f"{adv_id}.html"
+    email_draft_path = out_dir / f"{adv_id}.email-draft.txt"
+
+    markdown_path.write_text(render_markdown(advisory, commitment_hash=digest), encoding="utf-8")
+    preimage_path.write_text(
+        json.dumps(advisory, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    html_path.write_text(render_html(advisory, commitment_hash=digest), encoding="utf-8")
+    email_draft_path.write_text(
+        render_email_draft(
+            advisory,
+            commitment_hash=digest,
+            vendor_contact=vendor_contact,
+            vendor_name=vendor_name,
+        ),
+        encoding="utf-8",
+    )
+
+    pdf_path: Path | None = None
+    if generate_pdf:
+        pdf_path = _try_export_pdf(html_path, out_dir / f"{adv_id}.pdf")
+
+    return RenderedBundle(
+        advisory_id=adv_id,
+        sha3_512=digest,
+        markdown_path=markdown_path,
+        preimage_path=preimage_path,
+        html_path=html_path,
+        email_draft_path=email_draft_path,
+        pdf_path=pdf_path,
+    )
+
+
+def _load_json_file(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="td-cvd",
+        description="TinkeringDao Labs Coordinated Vulnerability Disclosure (CVD) CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_val = sub.add_parser("validate", help="Lint an advisory preimage against anti-slop & OPSEC gates.")
+    p_val.add_argument("preimage", type=Path, help="Path to TD-ADV-YYYY-NNN.preimage.json")
+    p_val.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_commit = sub.add_parser(
+        "commit-hash",
+        help="Compute SHA-3-512 of canonical preimage and record anonymized Day-0 ledger entry.",
+    )
+    p_commit.add_argument("preimage", type=Path, help="Path to TD-ADV-YYYY-NNN.preimage.json")
+    p_commit.add_argument("--ledger-dir", type=Path, default=Path("."), help="Directory containing ledger.json & LEDGER.md")
+    p_commit.add_argument("--date", type=str, default=None, help="UTC date YYYY-MM-DD (default: today)")
+    p_commit.add_argument("--status", type=str, default="Disclosed Privately", help="Ledger status string")
+    p_commit.add_argument("--published-path", type=str, default=None, help="Relative path once published")
+    p_commit.add_argument("--update", action="store_true", help="Allow status update for an existing ID (hash remains immutable)")
+    p_commit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_verify = sub.add_parser(
+        "verify",
+        help="Verify a disclosed advisory preimage against its Day-0 SHA-3-512 commitment hash.",
+    )
+    p_verify.add_argument("preimage", type=Path, help="Path to TD-ADV-YYYY-NNN.preimage.json")
+    p_verify.add_argument("--ledger-dir", type=Path, default=Path("."), help="Directory containing ledger.json & LEDGER.md")
+    p_verify.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_render = sub.add_parser(
+        "render",
+        help="Render vendor-ready Markdown/HTML report bundle + local email draft.",
+    )
+    p_render.add_argument("preimage", type=Path, help="Path to TD-ADV-YYYY-NNN.preimage.json")
+    p_render.add_argument("--out-dir", type=Path, required=True, help="Output directory for report bundle")
+    p_render.add_argument("--vendor-contact", type=str, default=None, help="Vendor contact email for draft header")
+    p_render.add_argument("--vendor-name", type=str, default=None, help="Vendor contact/team name for draft greeting")
+    p_render.add_argument("--pdf", action="store_true", help="Attempt PDF export via weasyprint or cupsfilter")
+    p_render.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "validate":
+        advisory = _load_json_file(args.preimage)
+        res = validate_advisory(advisory)
+        if args.as_json:
+            print(json.dumps(asdict(res), indent=2))
+        elif res.ok:
+            print(f"PASS: {advisory.get('id')} passed all anti-slop, threat-model, and OPSEC gates.")
+            for w in res.warnings:
+                print(f"  WARN: {w}")
+        else:
+            print(f"FAIL: {advisory.get('id', '<unknown>')} failed validation:")
+            for err in res.errors:
+                print(f"  - {err}")
+        return 0 if res.ok else 1
+
+    if args.command == "commit-hash":
+        advisory = _load_json_file(args.preimage)
+        try:
+            entry = record_commitment(
+                advisory,
+                args.ledger_dir,
+                date=args.date,
+                status=args.status,
+                published_path=args.published_path,
+                allow_update=args.update,
+            )
+        except ValueError as exc:
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(json.dumps(asdict(entry), indent=2))
+        else:
+            print(f"COMMITTED: {entry.id} ({entry.date}) [{entry.status}]")
+            print(f"SHA-3-512: {entry.sha3_512}")
+        return 0
+
+    if args.command == "verify":
+        ver = verify_commitment(args.preimage, args.ledger_dir)
+        if args.as_json:
+            print(json.dumps(asdict(ver), indent=2))
+        elif ver.verified:
+            print(f"VERIFIED: {ver.advisory_id} matches Day-0 SHA-3-512 commitment ({ver.ledger_date}).")
+            print(f"SHA-3-512: {ver.actual_hash}")
+        else:
+            print(f"FAILED: {ver.advisory_id} did not verify:")
+            for err in ver.errors:
+                print(f"  - {err}")
+        return 0 if ver.verified else 1
+
+    if args.command == "render":
+        advisory = _load_json_file(args.preimage)
+        try:
+            bundle = render_bundle(
+                advisory,
+                args.out_dir,
+                vendor_contact=args.vendor_contact,
+                vendor_name=args.vendor_name,
+                generate_pdf=args.pdf,
+            )
+        except ValueError as exc:
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        payload = {
+            "advisory_id": bundle.advisory_id,
+            "sha3_512": bundle.sha3_512,
+            "markdown_path": str(bundle.markdown_path),
+            "preimage_path": str(bundle.preimage_path),
+            "html_path": str(bundle.html_path),
+            "email_draft_path": str(bundle.email_draft_path),
+            "pdf_path": str(bundle.pdf_path) if bundle.pdf_path else None,
+        }
+        if args.as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"RENDERED: {bundle.advisory_id} -> {args.out_dir}")
+            print(f"  Markdown:    {bundle.markdown_path}")
+            print(f"  Preimage:    {bundle.preimage_path}")
+            print(f"  HTML:        {bundle.html_path}")
+            print(f"  Email Draft: {bundle.email_draft_path}")
+            if bundle.pdf_path:
+                print(f"  PDF:         {bundle.pdf_path}")
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

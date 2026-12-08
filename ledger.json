@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "hash_algorithm": "sha3_512",
+  "preimage_format": "canonical-json-v1",
+  "entries": [
+    {
+      "id": "TD-ADV-2026-001",
+      "date": "2026-12-08",
+      "sha3_512": "eb5377b7f73442ee8f24bedc5d405b94a1ad69d05880565f906d5e5c1491c03987def82bb7c1a4d528dbe1cd746ee391e2e3e3302645ef0ac51d30855e718f7c",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-002",
+      "date": "2026-12-08",
+      "sha3_512": "b4e38de45d9c677a988767802ac5cbaf166bc429a3c35b11c395681d3e38aba546aa20bc6fe1437b01a44079a9e7a14c4581b127c1de39c891b9e5ecdcf7a4e0",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-003",
+      "date": "2026-12-08",
+      "sha3_512": "75a8560c950562f6a91f5a9235d2c2e20247dc8d95ef5fff58e33e1c115f358edc7a1b716fbd08b80f8f50a06114a2d4e589e8871f5382b0a46a2587b5b4cb7e",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-004",
+      "date": "2026-12-08",
+      "sha3_512": "00149cbab735563919d52b4c392b602378a1ddc10c6e634e8c65bd07d31f8ac8b58e6c2e41d7818ca144a0930b9917cce7c03c8f3afe6d53d7cfaedfe9f67fb7",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-005",
+      "date": "2026-12-08",
+      "sha3_512": "4325b8751dfc334139ef510cef33241d840fa99585f0547c5b07cb54b014365891889737a150c75322989956f000a0f614652ede3a7d5bef3ecbecbe130a50f3",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    }
+  ]
+}
