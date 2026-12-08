@@ -238,8 +238,93 @@ class RenderAndCliTests(unittest.TestCase):
             self.assertIn("DRAFT ONLY", draft)
             self.assertIn("hello@tinkeringdao.dev", draft)
             self.assertIn("To: security@vendorx.example", draft)
-            self.assertIn("unconditional", draft.lower())
+            self.assertIn("Hello VendorX Engineering,", draft)
+            self.assertIn("Warm regards,", draft)
+            self.assertNotIn("out of courtesy", draft.lower())
+            self.assertNotIn("unsolicited patches", draft.lower())
             self.assertIn(bundle.sha3_512, draft)
+
+    def test_render_multi_finding_batch_emits_consolidated_draft(self) -> None:
+        adv1 = make_valid_advisory(id="TD-ADV-2026-001", title="First Confirmed Hardware Bug")
+        adv2 = make_valid_advisory(id="TD-ADV-2026-002", title="Second Confirmed Hardware Bug")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = root / "TD-ADV-2026-001.preimage.json"
+            p2 = root / "TD-ADV-2026-002.preimage.json"
+            p1.write_text(json.dumps(adv1, indent=2), encoding="utf-8")
+            p2.write_text(json.dumps(adv2, indent=2), encoding="utf-8")
+            out_dir = root / "dist"
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = td_cvd.main(
+                    [
+                        "render",
+                        str(p1),
+                        str(p2),
+                        "--out-dir",
+                        str(out_dir),
+                        "--vendor-contact",
+                        "security@vendorx.example",
+                        "--vendor-name",
+                        "Alex",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(len(payload["bundles"]), 2)
+            consolidated = Path(payload["consolidated_email_draft_path"])
+            self.assertTrue(consolidated.exists())
+            text = consolidated.read_text(encoding="utf-8")
+            self.assertIn("Hello Alex,", text)
+            self.assertIn("TD-ADV-2026-001", text)
+            self.assertIn("TD-ADV-2026-002", text)
+            self.assertIn(td_cvd.compute_commitment_hash(adv1), text)
+            self.assertIn(td_cvd.compute_commitment_hash(adv2), text)
+
+    def test_publish_freezes_day0_preimage_and_appends_post_timeline_to_markdown(self) -> None:
+        adv = make_valid_advisory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger_dir = root / "repo"
+            src = root / "private" / "TD-ADV-2026-001.preimage.json"
+            src.parent.mkdir(parents=True)
+            src.write_text(json.dumps(adv, indent=2), encoding="utf-8")
+
+            entry = td_cvd.record_commitment(adv, ledger_dir, date="2026-12-08")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = td_cvd.main(
+                    [
+                        "publish",
+                        str(src),
+                        "--ledger-dir",
+                        str(ledger_dir),
+                        "--event",
+                        "2026-12-15: Vendor acknowledged report",
+                        "--event",
+                        "2027-01-10: Fix merged and coordinated disclosure published",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            pub_payload = json.loads(buf.getvalue())
+            pub_md = Path(pub_payload["markdown_path"])
+            pub_preimage = Path(pub_payload["preimage_path"])
+            self.assertTrue(pub_md.exists())
+            self.assertTrue(pub_preimage.exists())
+
+            md_text = pub_md.read_text(encoding="utf-8")
+            self.assertIn("## Post-Commitment Timeline", md_text)
+            self.assertIn("2026-12-15", md_text)
+            self.assertIn("2027-01-10", md_text)
+
+            ver = td_cvd.verify_commitment(pub_preimage, ledger_dir)
+            self.assertTrue(ver.verified, msg=f"Verify failed after publish: {ver.errors}")
+            self.assertEqual(ver.status, "Published")
+            self.assertEqual(ver.actual_hash, entry.sha3_512)
 
     def test_cli_end_to_end_validate_commit_verify_and_render(self) -> None:
         adv = make_valid_advisory()

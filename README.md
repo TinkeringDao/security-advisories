@@ -53,6 +53,10 @@ python3 tools/td_cvd.py commit-hash private/TD-ADV-2026-001.preimage.json --ledg
 # Verify a published preimage against the Day-0 SHA-3-512 commitment
 python3 tools/td_cvd.py verify advisories/TD-ADV-2026-001.preimage.json --ledger-dir .
 
-# Render a vendor-ready Markdown report bundle + private email draft
+# Render one or more vendor-ready Markdown report bundles + consolidated email draft
 python3 tools/td_cvd.py render private/TD-ADV-2026-001.preimage.json --out-dir dist/TD-ADV-2026-001
+
+# Publish a verified advisory (freezes Day-0 preimage in advisories/ and appends post-commitment timeline to .md)
+python3 tools/td_cvd.py publish private/TD-ADV-2026-001.preimage.json --ledger-dir . \
+  --event "2026-12-15: Vendor acknowledged report"
 ```

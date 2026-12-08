@@ -427,7 +427,12 @@ class RenderedBundle:
     pdf_path: Path | None = None
 
 
-def render_markdown(advisory: dict[str, Any], *, commitment_hash: str | None = None) -> str:
+def render_markdown(
+    advisory: dict[str, Any],
+    *,
+    commitment_hash: str | None = None,
+    post_timeline: list[dict[str, str]] | None = None,
+) -> str:
     """Render a crisp 1-page vendor-ready TD-ADV-YYYY-NNN Markdown advisory."""
     digest = commitment_hash or compute_commitment_hash(advisory)
     artifact = advisory["artifact"]
@@ -445,6 +450,13 @@ def render_markdown(advisory: dict[str, Any], *, commitment_hash: str | None = N
         f"- `{entry['date']}`: {entry['event']}" for entry in advisory["timeline"]
     )
 
+    post_section = ""
+    if post_timeline:
+        post_lines = "\n".join(
+            f"- `{entry['date']}`: {entry['event']}" for entry in post_timeline
+        )
+        post_section = f"\n## Post-Commitment Timeline\n{post_lines}\n"
+
     return (
         f"# {advisory['id']}: {advisory['title']}\n\n"
         f"- **Target:** {advisory['target']}\n"
@@ -461,9 +473,8 @@ def render_markdown(advisory: dict[str, Any], *, commitment_hash: str | None = N
         f"## Reproduction / Proof of Concept\n{advisory['reproduction']}\n\n"
         f"## Impact\n{advisory['impact']}\n\n"
         f"## Remediation Direction (High-Level)\n{remediation_lines}\n\n"
-        "*(Report-first disclosure: no unsolicited patch is attached; TinkeringDao Labs is "
-        "available to help verify fixes if requested.)*\n\n"
         f"## Disclosure Timeline\n{timeline_lines}\n"
+        f"{post_section}"
     )
 
 
@@ -556,7 +567,7 @@ def render_email_draft(
     """Render a local-only private disclosure email draft for human review before sending."""
     digest = commitment_hash or compute_commitment_hash(advisory)
     to_addr = vendor_contact or "<vendor-security-contact>"
-    greeting = f"Hi {vendor_name}," if vendor_name else "Hello,"
+    greeting = f"Hello {vendor_name}," if vendor_name else "Hello,"
 
     return (
         "====================================================================\n"
@@ -564,32 +575,83 @@ def render_email_draft(
         "====================================================================\n"
         f"From: Vaisakhan Arackal Sanu — TinkeringDao Labs <{DEFAULT_DISCLOSURE_EMAIL}>\n"
         f"To: {to_addr}\n"
-        f"Subject: [{advisory['id']}] Private Security / Reliability Report: {advisory['title']}\n"
-        f"Attachments: {advisory['id']}.md (and optional {advisory['id']}.html)\n"
+        f"Subject: [{advisory['id']}] Private Firmware & Security Review Note: {advisory['title']}\n"
+        f"Attachments: {advisory['id']}.md\n"
         "--------------------------------------------------------------------\n\n"
         f"{greeting}\n\n"
-        f"During an evaluation of {advisory['target']} ({advisory['affected_version']}), "
-        "TinkeringDao Labs identified and deterministically verified the following finding:\n\n"
-        f"- Advisory ID: {advisory['id']}\n"
-        f"- Title: {advisory['title']}\n"
-        f"- Classification: {advisory['tier']} | {advisory['severity']} ({advisory['confidence']})\n"
-        f"- Component: {advisory['component']}\n\n"
-        "Summary:\n"
+        f"While evaluating {advisory['target']} ({advisory['affected_version']}), "
+        "I found a concrete issue that I wanted to share with your engineering team privately:\n\n"
+        f"- {advisory['id']} ({advisory['component']}): {advisory['title']}\n\n"
         f"{advisory['summary']}\n\n"
-        "This report is shared privately and unconditionally out of courtesy for your engineering "
-        "team to triage against your intended threat model. We have not attached unsolicited "
-        "patches, and credit or partnership is never a condition of sharing. We are happy to "
-        "help verify a fix or coordinate public documentation once you have reviewed it.\n\n"
-        "For transparency and timestamping without disclosing any vendor or technical details "
-        "prematurely, we record an anonymized SHA-3-512 commitment hash of the canonical report "
-        "preimage in our public ledger (github.com/TinkeringDao/security-advisories):\n"
-        f"SHA-3-512: {digest}\n\n"
-        "If you choose to publish a GitHub Security Advisory (GHSA) or release note after triage, "
-        "our handle is @TinkeringDao. Please let us know if you would like any additional "
-        "reproduction artifacts or if you prefer us to open a public issue once addressed.\n\n"
-        "Best regards,\n"
+        "I attached a 1-page write-up with exact file/line references and reproduction notes. "
+        "Happy to help test fixes if useful.\n\n"
+        "For timestamping without publishing any vendor or technical details early, I logged an "
+        "anonymized SHA-3-512 hash of this report in our public ledger "
+        "(https://github.com/TinkeringDao/security-advisories):\n"
+        f"- {advisory['id']}: {digest}\n\n"
+        "Once your team has had a look, let me know if you would like me to open a GitHub Issue "
+        "for tracking (or if you use GitHub Security Advisories, my handle is @TinkeringDao).\n\n"
+        "Warm regards,\n\n"
         "Vaisakhan Arackal Sanu\n"
-        f"TinkeringDao Labs ({DEFAULT_DISCLOSURE_EMAIL})\n"
+        "TinkeringDao Labs\n"
+        f"{DEFAULT_DISCLOSURE_EMAIL}\n"
+        "https://tinkeringdao.dev\n"
+        "https://github.com/TinkeringDao\n"
+    )
+
+
+def render_consolidated_email_draft(
+    advisories: list[dict[str, Any]],
+    *,
+    vendor_contact: str | None = None,
+    vendor_name: str | None = None,
+) -> str:
+    """Render a consolidated plain-text private disclosure draft for a multi-finding batch."""
+    to_addr = vendor_contact or "<vendor-security-contact>"
+    greeting = f"Hello {vendor_name}," if vendor_name else "Hello,"
+    ids = [str(a["id"]) for a in advisories]
+    id_range = f"{ids[0]}..{ids[-1].split('-')[-1]}" if len(ids) > 1 else ids[0]
+    target = advisories[0]["target"]
+    version = advisories[0]["affected_version"]
+    attachments = ", ".join(f"{adv_id}.md" for adv_id in ids)
+
+    item_lines = []
+    hash_lines = []
+    for idx, adv in enumerate(advisories, start=1):
+        digest = compute_commitment_hash(adv)
+        cwe_suffix = f", {adv['cwe']}" if adv.get("cwe") else ""
+        item_lines.append(f"{idx}. {adv['id']} ({adv['component']}{cwe_suffix}): {adv['title']}")
+        hash_lines.append(f"- {adv['id']}: {digest}")
+
+    return (
+        "====================================================================\n"
+        "DRAFT ONLY — HUMAN REVIEW AND EXPLICIT APPROVAL REQUIRED BEFORE SEND\n"
+        "====================================================================\n"
+        f"From: Vaisakhan Arackal Sanu — TinkeringDao Labs <{DEFAULT_DISCLOSURE_EMAIL}>\n"
+        f"To: {to_addr}\n"
+        f"Subject: Private Firmware & Safety Review Notes ({id_range})\n"
+        f"Attachments: {attachments}\n"
+        "--------------------------------------------------------------------\n\n"
+        f"{greeting}\n\n"
+        f"While evaluating {target} ({version}), I found {len(advisories)} concrete issues "
+        "that I wanted to share with your engineering team privately:\n\n"
+        + "\n".join(item_lines)
+        + "\n\n"
+        f"I attached a 1-page write-up for each of the {len(advisories)} issues with exact "
+        "file/line references and reproduction notes. Happy to help test fixes if useful.\n\n"
+        "For timestamping without publishing any vendor or technical details early, I logged "
+        "anonymized SHA-3-512 hashes of these reports in our public ledger "
+        "(https://github.com/TinkeringDao/security-advisories):\n"
+        + "\n".join(hash_lines)
+        + "\n\n"
+        "Once your team has had a look, let me know if you would like me to open GitHub Issues "
+        "for tracking (or if you use GitHub Security Advisories, my handle is @TinkeringDao).\n\n"
+        "Warm regards,\n\n"
+        "Vaisakhan Arackal Sanu\n"
+        "TinkeringDao Labs\n"
+        f"{DEFAULT_DISCLOSURE_EMAIL}\n"
+        "https://tinkeringdao.dev\n"
+        "https://github.com/TinkeringDao\n"
     )
 
 
@@ -670,6 +732,75 @@ def render_bundle(
     )
 
 
+@dataclass(frozen=True)
+class PublishedAdvisory:
+    advisory_id: str
+    sha3_512: str
+    markdown_path: Path
+    preimage_path: Path
+    ledger_date: str
+
+
+def _parse_post_events(raw_events: list[str] | None) -> list[dict[str, str]]:
+    parsed: list[dict[str, str]] = []
+    for item in raw_events or []:
+        if ":" not in item:
+            raise ValueError(f"Post-commitment event must be 'YYYY-MM-DD: <event>', got: {item!r}")
+        date_part, event_part = item.split(":", 1)
+        date_str = date_part.strip()
+        event_str = event_part.strip()
+        if not _DATE_RE.match(date_str) or len(event_str) < 5:
+            raise ValueError(f"Invalid post-commitment event: {item!r}")
+        parsed.append({"date": date_str, "event": event_str})
+    return parsed
+
+
+def publish_advisory(
+    preimage_path: Path,
+    ledger_dir: Path,
+    *,
+    post_events: list[str] | None = None,
+    advisories_subdir: str = "advisories",
+) -> PublishedAdvisory:
+    """Verify Day-0 hash, copy frozen preimage, render public Markdown, and mark ledger Published."""
+    ver = verify_commitment(preimage_path, ledger_dir)
+    if not ver.verified:
+        raise ValueError(f"Cannot publish unverified preimage: {'; '.join(ver.errors)}")
+
+    advisory = _load_json_file(preimage_path)
+    adv_id = str(advisory["id"])
+    post_timeline = _parse_post_events(post_events)
+
+    pub_dir = ledger_dir / advisories_subdir
+    pub_dir.mkdir(parents=True, exist_ok=True)
+    dst_preimage = pub_dir / f"{adv_id}.preimage.json"
+    dst_markdown = pub_dir / f"{adv_id}.md"
+
+    dst_preimage.write_bytes(preimage_path.read_bytes())
+    dst_markdown.write_text(
+        render_markdown(advisory, commitment_hash=ver.actual_hash, post_timeline=post_timeline),
+        encoding="utf-8",
+    )
+
+    rel_md = f"{advisories_subdir}/{adv_id}.md"
+    entry = record_commitment(
+        advisory,
+        ledger_dir,
+        date=ver.ledger_date,
+        status="Published",
+        published_path=rel_md,
+        allow_update=True,
+    )
+
+    return PublishedAdvisory(
+        advisory_id=adv_id,
+        sha3_512=entry.sha3_512,
+        markdown_path=dst_markdown,
+        preimage_path=dst_preimage,
+        ledger_date=entry.date,
+    )
+
+
 def _load_json_file(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -707,14 +838,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_render = sub.add_parser(
         "render",
-        help="Render vendor-ready Markdown/HTML report bundle + local email draft.",
+        help="Render vendor-ready Markdown/HTML report bundle(s) + local email draft.",
     )
-    p_render.add_argument("preimage", type=Path, help="Path to TD-ADV-YYYY-NNN.preimage.json")
-    p_render.add_argument("--out-dir", type=Path, required=True, help="Output directory for report bundle")
+    p_render.add_argument("preimages", nargs="+", type=Path, help="One or more TD-ADV-YYYY-NNN.preimage.json paths")
+    p_render.add_argument("--out-dir", type=Path, required=True, help="Output directory for report bundle(s)")
     p_render.add_argument("--vendor-contact", type=str, default=None, help="Vendor contact email for draft header")
     p_render.add_argument("--vendor-name", type=str, default=None, help="Vendor contact/team name for draft greeting")
     p_render.add_argument("--pdf", action="store_true", help="Attempt PDF export via weasyprint or cupsfilter")
     p_render.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_pub = sub.add_parser(
+        "publish",
+        help="Verify Day-0 hash, freeze preimage into advisories/, render public Markdown with post-commitment timeline, and mark Published.",
+    )
+    p_pub.add_argument("preimage", type=Path, help="Path to Day-0 TD-ADV-YYYY-NNN.preimage.json")
+    p_pub.add_argument("--ledger-dir", type=Path, default=Path("."), help="Directory containing ledger.json, LEDGER.md, and advisories/")
+    p_pub.add_argument("--event", action="append", dest="events", default=[], help="Post-commitment timeline entry 'YYYY-MM-DD: <event>' (repeatable)")
+    p_pub.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     return parser
 
@@ -776,41 +916,113 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ver.verified else 1
 
     if args.command == "render":
-        advisory = _load_json_file(args.preimage)
-        try:
-            bundle = render_bundle(
-                advisory,
-                args.out_dir,
+        advisories = [_load_json_file(p) for p in args.preimages]
+        if len(advisories) == 1:
+            try:
+                bundle = render_bundle(
+                    advisories[0],
+                    args.out_dir,
+                    vendor_contact=args.vendor_contact,
+                    vendor_name=args.vendor_name,
+                    generate_pdf=args.pdf,
+                )
+            except ValueError as exc:
+                if args.as_json:
+                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                else:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+
+            payload = {
+                "advisory_id": bundle.advisory_id,
+                "sha3_512": bundle.sha3_512,
+                "markdown_path": str(bundle.markdown_path),
+                "preimage_path": str(bundle.preimage_path),
+                "html_path": str(bundle.html_path),
+                "email_draft_path": str(bundle.email_draft_path),
+                "pdf_path": str(bundle.pdf_path) if bundle.pdf_path else None,
+            }
+            if args.as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"RENDERED: {bundle.advisory_id} -> {args.out_dir}")
+                print(f"  Markdown:    {bundle.markdown_path}")
+                print(f"  Preimage:    {bundle.preimage_path}")
+                print(f"  HTML:        {bundle.html_path}")
+                print(f"  Email Draft: {bundle.email_draft_path}")
+                if bundle.pdf_path:
+                    print(f"  PDF:         {bundle.pdf_path}")
+            return 0
+
+        bundles_payload = []
+        for adv in advisories:
+            try:
+                b = render_bundle(
+                    adv,
+                    args.out_dir / str(adv["id"]),
+                    vendor_contact=args.vendor_contact,
+                    vendor_name=args.vendor_name,
+                    generate_pdf=args.pdf,
+                )
+            except ValueError as exc:
+                if args.as_json:
+                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                else:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+            bundles_payload.append(
+                {
+                    "advisory_id": b.advisory_id,
+                    "sha3_512": b.sha3_512,
+                    "markdown_path": str(b.markdown_path),
+                    "preimage_path": str(b.preimage_path),
+                    "html_path": str(b.html_path),
+                    "email_draft_path": str(b.email_draft_path),
+                    "pdf_path": str(b.pdf_path) if b.pdf_path else None,
+                }
+            )
+        consolidated_path = args.out_dir / "CONSOLIDATED_EMAIL_DRAFT.txt"
+        consolidated_path.write_text(
+            render_consolidated_email_draft(
+                advisories,
                 vendor_contact=args.vendor_contact,
                 vendor_name=args.vendor_name,
-                generate_pdf=args.pdf,
-            )
+            ),
+            encoding="utf-8",
+        )
+        batch_payload = {
+            "bundles": bundles_payload,
+            "consolidated_email_draft_path": str(consolidated_path),
+        }
+        if args.as_json:
+            print(json.dumps(batch_payload, indent=2))
+        else:
+            print(f"RENDERED {len(bundles_payload)} ADVISORIES -> {args.out_dir}")
+            print(f"  Consolidated Email Draft: {consolidated_path}")
+        return 0
+
+    if args.command == "publish":
+        try:
+            pub = publish_advisory(args.preimage, args.ledger_dir, post_events=args.events)
         except ValueError as exc:
             if args.as_json:
                 print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
             else:
                 print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-
-        payload = {
-            "advisory_id": bundle.advisory_id,
-            "sha3_512": bundle.sha3_512,
-            "markdown_path": str(bundle.markdown_path),
-            "preimage_path": str(bundle.preimage_path),
-            "html_path": str(bundle.html_path),
-            "email_draft_path": str(bundle.email_draft_path),
-            "pdf_path": str(bundle.pdf_path) if bundle.pdf_path else None,
+        pub_payload = {
+            "advisory_id": pub.advisory_id,
+            "sha3_512": pub.sha3_512,
+            "ledger_date": pub.ledger_date,
+            "markdown_path": str(pub.markdown_path),
+            "preimage_path": str(pub.preimage_path),
         }
         if args.as_json:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(pub_payload, indent=2))
         else:
-            print(f"RENDERED: {bundle.advisory_id} -> {args.out_dir}")
-            print(f"  Markdown:    {bundle.markdown_path}")
-            print(f"  Preimage:    {bundle.preimage_path}")
-            print(f"  HTML:        {bundle.html_path}")
-            print(f"  Email Draft: {bundle.email_draft_path}")
-            if bundle.pdf_path:
-                print(f"  PDF:         {bundle.pdf_path}")
+            print(f"PUBLISHED: {pub.advisory_id} (Day-0: {pub.ledger_date})")
+            print(f"  Markdown: {pub.markdown_path}")
+            print(f"  Preimage: {pub.preimage_path} (frozen Day-0 bytes)")
         return 0
 
     return 2
