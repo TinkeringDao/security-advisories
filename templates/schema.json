@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/TinkeringDao/security-advisories/blob/main/templates/schema.json",
   "title": "TinkeringDao Labs Security Advisory Preimage",
-  "description": "Canonical structured preimage for TD-ADV-YYYY-NNN advisories used for anti-slop validation, SHA-3-512 commitment hashing, and vendor report rendering.",
+  "description": "Canonical structured preimage for TD-ADV-YYYY-NNN advisories used for verification gating, SHA-3-512 commitment hashing, and vendor report rendering.",
   "type": "object",
   "additionalProperties": false,
   "required": [

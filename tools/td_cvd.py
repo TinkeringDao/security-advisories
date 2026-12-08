@@ -2,7 +2,7 @@
 """TinkeringDao Labs Coordinated Vulnerability Disclosure (CVD) Toolkit.
 
 Single deep module providing:
-- `validate_advisory`: Anti-slop, deterministic proof, threat-model, and OPSEC validation.
+- `validate_advisory`: Deterministic proof, threat-model, and OPSEC validation.
 - `canonicalize_preimage` / `compute_commitment_hash`: Canonical JSON + SHA-3-512 hashing.
 - `record_commitment` / `verify_commitment`: Anonymized Day-0 ledger management & verification.
 - `render_bundle`: Vendor-ready Markdown report, canonical preimage, and email draft bundle.
@@ -118,7 +118,7 @@ def _iter_string_values(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
 
 
 def validate_advisory(advisory: dict[str, Any]) -> ValidationResult:
-    """Validate an advisory preimage against anti-slop, threat-model, and OPSEC gates."""
+    """Validate an advisory preimage against deterministic proof, threat-model, and OPSEC gates."""
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -681,7 +681,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_val = sub.add_parser("validate", help="Lint an advisory preimage against anti-slop & OPSEC gates.")
+    p_val = sub.add_parser("validate", help="Validate an advisory preimage against verification & OPSEC gates.")
     p_val.add_argument("preimage", type=Path, help="Path to TD-ADV-YYYY-NNN.preimage.json")
     p_val.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
@@ -729,7 +729,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.as_json:
             print(json.dumps(asdict(res), indent=2))
         elif res.ok:
-            print(f"PASS: {advisory.get('id')} passed all anti-slop, threat-model, and OPSEC gates.")
+            print(f"PASS: {advisory.get('id')} passed all verification, threat-model, and OPSEC gates.")
             for w in res.warnings:
                 print(f"  WARN: {w}")
         else:
