@@ -306,6 +306,8 @@ class RenderAndCliTests(unittest.TestCase):
                         "2026-12-15: Vendor acknowledged report",
                         "--event",
                         "2027-01-10: Fix merged and coordinated disclosure published",
+                        "--status-note",
+                        "Published (Fixed in v1.4.3)",
                         "--json",
                     ]
                 )
@@ -317,6 +319,7 @@ class RenderAndCliTests(unittest.TestCase):
             self.assertTrue(pub_preimage.exists())
 
             md_text = pub_md.read_text(encoding="utf-8")
+            self.assertIn("- **Disclosure Status:** Published (Fixed in v1.4.3)", md_text)
             self.assertIn("## Post-Commitment Timeline", md_text)
             self.assertIn("2026-12-15", md_text)
             self.assertIn("2027-01-10", md_text)
