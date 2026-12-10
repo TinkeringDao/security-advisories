@@ -15,4 +15,4 @@ python3 tools/td_cvd.py verify advisories/<TD-ADV-YYYY-NNN>.preimage.json --ledg
 | `TD-ADV-2026-003` | `2026-12-08` | `75a8560c950562f6a91f5a9235d2c2e20247dc8d95ef5fff58e33e1c115f358edc7a1b716fbd08b80f8f50a06114a2d4e589e8871f5382b0a46a2587b5b4cb7e` | Disclosed Privately | — |
 | `TD-ADV-2026-004` | `2026-12-08` | `00149cbab735563919d52b4c392b602378a1ddc10c6e634e8c65bd07d31f8ac8b58e6c2e41d7818ca144a0930b9917cce7c03c8f3afe6d53d7cfaedfe9f67fb7` | Disclosed Privately | — |
 | `TD-ADV-2026-005` | `2026-12-08` | `4325b8751dfc334139ef510cef33241d840fa99585f0547c5b07cb54b014365891889737a150c75322989956f000a0f614652ede3a7d5bef3ecbecbe130a50f3` | Disclosed Privately | — |
-| `TD-ADV-2026-006` | `2026-12-10` | `de8bc3c4bc07e30eb59b90fa15172e1d452456267bcc9bd3aebde176844ba975819f91080c37506554717cd5d40a5dd89dc5e40f4ab8763ac6cc76845169b73e` | Disclosed Privately | — |
+| `TD-ADV-2026-006` | `2026-12-10` | `de8bc3c4bc07e30eb59b90fa15172e1d452456267bcc9bd3aebde176844ba975819f91080c37506554717cd5d40a5dd89dc5e40f4ab8763ac6cc76845169b73e` | Published | [`advisories/TD-ADV-2026-006.md`](advisories/TD-ADV-2026-006.md) |

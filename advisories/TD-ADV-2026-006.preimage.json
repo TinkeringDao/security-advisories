@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.0",
+  "id": "TD-ADV-2026-006",
+  "title": "Pairing Rate-Limit and Auth Lockout Bypass via Default Uvicorn X-Forwarded-For Trust",
+  "target": "TinkeringDao / Citta (github.com/TinkeringDao/Citta)",
+  "affected_version": "v1.0.0 (commit 868f609fa078367621f9cc74e799b4963a3fb5c2)",
+  "artifact": {
+    "name": "src/citta/api/server.py",
+    "sha256": "3fa58cf97fbcc5b58e1fa16896ba3ce8d6e65809ab18ea634552c44519d425df",
+    "commit_sha": "868f609fa078367621f9cc74e799b4963a3fb5c2"
+  },
+  "component": "src/citta/api/server.py:305-314, 1110-1116 (_client_ip / main) & src/citta/llm_supervisor.py:152",
+  "tier": "Tier 1 — Security Vulnerability",
+  "cwe": "CWE-348",
+  "severity": "Medium",
+  "confidence": "Verified-Emulation",
+  "discovery_method": "White-box static trace and live dynamic verification by TinkeringDao Labs",
+  "reporter": "Vaisakhan Arackal Sanu — TinkeringDao Labs (@TinkeringDao)",
+  "disclosure_status": "First-Party Coordinated Disclosure (patch in progress for v1.0.1)",
+  "summary": "Citta's pairing rate limiter (5 requests/60s -> HTTP 429) and auth-layer lockout on POST /v1/pair/claim key their per-client buckets on request.client.host. Because uvicorn.run() leaves Uvicorn's default proxy_headers=True and forwarded_allow_ips='127.0.0.1', any loopback peer or loopback reverse proxy (such as tailscale serve) allows a caller to rotate the X-Forwarded-For header on every request, bypassing both rate limiting and lockout while spoofing Uvicorn access logs.",
+  "root_cause": "In src/citta/api/server.py:305-314, both the HTTP sliding-window rate limiter and auth failure lockout key on _client_ip (request.client.host). At server.py:1116 (and llm_supervisor.py:152), uvicorn.run(app, host=host, port=port, server_header=False) omits proxy_headers=False. Uvicorn therefore applies ProxyHeadersMiddleware for loopback peers and replaces client.host with the attacker-controlled X-Forwarded-For header value.",
+  "reproduction": "1. Start Citta v1.0.0 gateway locally (127.0.0.1). 2. Baseline without X-Forwarded-For: send two invalid POST /v1/pair/claim requests; request #1 returns HTTP 401 and request #2 triggers HTTP 429 Too many pairing attempts. 3. Bypass with rotated header: send 8 consecutive invalid POST /v1/pair/claim requests each with a distinct X-Forwarded-For header (e.g., 198.51.100.1 through 198.51.100.8). All 8 return HTTP 401 with zero 429 or lockout responses, and Uvicorn access logs attribute each request to the spoofed IP.",
+  "impact": "Loopback peers, co-located containers, or clients routed through a loopback reverse proxy (such as tailscale serve) can completely bypass per-client rate limiting and auth lockout on POST /v1/pair/claim, churn the 4096-entry RateLimiter map, and forge client IP attribution in Uvicorn access logs. Residual brute-force risk against the 192-bit pairing secret remains low, making this a defense-in-depth trust-boundary bypass.",
+  "remediation_direction": [
+    "Pass proxy_headers=False (and/or forwarded_allow_ips=[]) to uvicorn.run() in src/citta/api/server.py:1116 and src/citta/llm_supervisor.py:152.",
+    "Add a regression test verifying that rotating X-Forwarded-For headers across POST /v1/pair/claim requests still triggers HTTP 429 rate limiting."
+  ],
+  "timeline": [
+    {
+      "date": "2026-12-10",
+      "event": "Discovered and dynamically verified against TinkeringDao/Citta v1.0.0 by TinkeringDao Labs"
+    }
+  ]
+}
