@@ -50,6 +50,46 @@
       "status": "Published",
       "preimage_format": "canonical-json-v1",
       "published_path": "advisories/TD-ADV-2026-006.md"
+    },
+    {
+      "id": "TD-ADV-2026-007",
+      "date": "2026-12-15",
+      "sha3_512": "a73360ec5737f86671e7918bb684b7ed47b913627b45aebf6235889f02587b34a3ffd9996db80ae203bf5e1be87abd8700e810029b584d653670fa85d3daef8a",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-008",
+      "date": "2026-12-15",
+      "sha3_512": "6b506378330d05379a81fb4f5fd07cb44bdd9ec3460c8ab18336075cff2b673cc3f2503781d98dc6c4b9d4c07458672323f298b86b8cf3ccd5f50060747a9418",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-009",
+      "date": "2026-12-15",
+      "sha3_512": "f9b7bb6256602dfdbcdef5f332aaccfdc4383ada61d5fc37fbc2fbd7cb5f6d12f84bf4f531ae68d7bd9841fd78b737195ed81d7e83be06395663adfa99c7fcee",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-010",
+      "date": "2026-12-15",
+      "sha3_512": "40cf62c7679b2a8f908dd511cc12e994eaed215a6962ef683a4e306345295306bc45bc2104de8c9ee87faefdc7da280c2de5bbd8da1ba6291877f3081201a0ab",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-011",
+      "date": "2026-12-15",
+      "sha3_512": "bb1c47099d487d8f510ec82e12c9a7a63ed95d62850d8d8dd602ad4a90aee3d702229ab5b4875f524088501e390d71bbccc701a539b4fcc6561f3852dcc64863",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
     }
   ]
 }
