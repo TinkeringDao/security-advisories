@@ -432,6 +432,7 @@ def render_markdown(
     *,
     commitment_hash: str | None = None,
     post_timeline: list[dict[str, str]] | None = None,
+    status_override: str | None = None,
 ) -> str:
     """Render a crisp 1-page vendor-ready TD-ADV-YYYY-NNN Markdown advisory."""
     digest = commitment_hash or compute_commitment_hash(advisory)
@@ -466,7 +467,7 @@ def render_markdown(
         f"- **Severity & Confidence:** `{advisory['severity']}` | `{advisory['confidence']}`\n"
         f"- **Discovery Method:** {advisory['discovery_method']}\n"
         f"- **Reporter / Credit:** {advisory['reporter']}\n"
-        f"- **Disclosure Status:** {advisory['disclosure_status']}\n"
+        f"- **Disclosure Status:** {status_override or advisory['disclosure_status']}\n"
         f"- **Commitment Hash (`SHA-3-512`):** `{digest}`\n\n"
         f"## Summary\n{advisory['summary']}\n\n"
         f"## Root Cause\n{advisory['root_cause']}\n\n"
@@ -760,6 +761,7 @@ def publish_advisory(
     ledger_dir: Path,
     *,
     post_events: list[str] | None = None,
+    status_note: str | None = None,
     advisories_subdir: str = "advisories",
 ) -> PublishedAdvisory:
     """Verify Day-0 hash, copy frozen preimage, render public Markdown, and mark ledger Published."""
@@ -778,7 +780,12 @@ def publish_advisory(
 
     dst_preimage.write_bytes(preimage_path.read_bytes())
     dst_markdown.write_text(
-        render_markdown(advisory, commitment_hash=ver.actual_hash, post_timeline=post_timeline),
+        render_markdown(
+            advisory,
+            commitment_hash=ver.actual_hash,
+            post_timeline=post_timeline,
+            status_override=status_note or "Published",
+        ),
         encoding="utf-8",
     )
 
@@ -854,6 +861,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("preimage", type=Path, help="Path to Day-0 TD-ADV-YYYY-NNN.preimage.json")
     p_pub.add_argument("--ledger-dir", type=Path, default=Path("."), help="Directory containing ledger.json, LEDGER.md, and advisories/")
     p_pub.add_argument("--event", action="append", dest="events", default=[], help="Post-commitment timeline entry 'YYYY-MM-DD: <event>' (repeatable)")
+    p_pub.add_argument("--status-note", type=str, default=None, help="Published disclosure status line for rendered Markdown (default: Published)")
     p_pub.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     return parser
@@ -1003,7 +1011,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "publish":
         try:
-            pub = publish_advisory(args.preimage, args.ledger_dir, post_events=args.events)
+            pub = publish_advisory(
+                args.preimage,
+                args.ledger_dir,
+                post_events=args.events,
+                status_note=args.status_note,
+            )
         except ValueError as exc:
             if args.as_json:
                 print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
