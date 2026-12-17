@@ -90,6 +90,22 @@
       "status": "Disclosed Privately",
       "preimage_format": "canonical-json-v1",
       "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-012",
+      "date": "2026-12-17",
+      "sha3_512": "387c027cc9962811c1f17e5fed2d392a4d52cac156af11eee0696d4154c681b032d384ed9b266205dac5f3d6df3f151304dfe782648086d8558ed4a39c2dfae7",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-013",
+      "date": "2026-12-17",
+      "sha3_512": "b13960b3ee5b23cd7d956b140970590f6dcc54dc531cb98eb976fda56259bb65ab87110a3d2c7a781dd5420f8acc13003d64f0bc817ee72d3b0e0c68c725b6e5",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
     }
   ]
 }
