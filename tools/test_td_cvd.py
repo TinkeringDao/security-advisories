@@ -482,8 +482,150 @@ class RenderAndCliTests(unittest.TestCase):
         golden_path = repo_root / "evals" / "cve_golden_cases.jsonl"
         rep = td_cvd.evaluate_golden_corpus(golden_path)
         self.assertTrue(rep["ok"], msg=f"Golden corpus failures: {rep['failures']}")
-        self.assertEqual(rep["total_cases"], 24)
-        self.assertEqual(rep["passed_cases"], 24)
+        self.assertGreaterEqual(rep["total_cases"], 24)
+        self.assertEqual(rep["passed_cases"], rep["total_cases"])
+
+
+class LeanCounterexampleGateTests(unittest.TestCase):
+    def test_valid_bv_decide_and_omega_counterexamples_verify_via_leanchecker(self) -> None:
+        bv_proof = """import Std.Tactic.BVDecide
+
+abbrev Input := BitVec 8
+abbrev model (x : Input) : BitVec 8 := x - 1#8
+abbrev satisfies_preconditions (x : Input) : Prop := x = 0#8
+abbrev violates_safety_spec (y : BitVec 8) : Prop := y ≥ 128#8
+
+theorem counterexample : ∃ input : Input, satisfies_preconditions input ∧ violates_safety_spec (model input) :=
+  ⟨0#8, by bv_decide⟩
+"""
+        omega_proof = """abbrev Input := Nat × Nat
+abbrev model (x : Input) : Nat := x.1 + x.2
+abbrev satisfies_preconditions (x : Input) : Prop := x.1 ≤ 100 ∧ x.2 ≤ 100 ∧ x.1 + x.2 > 128
+abbrev violates_safety_spec (len : Nat) : Prop := len > 128
+
+theorem counterexample : ∃ input : Input, satisfies_preconditions input ∧ violates_safety_spec (model input) := by
+  refine ⟨(80, 60), ?_⟩
+  dsimp [satisfies_preconditions, violates_safety_spec, model]
+  omega
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_bv = root / "BvUnderflow.lean"
+            p_om = root / "OmegaBounds.lean"
+            p_bv.write_text(bv_proof, encoding="utf-8")
+            p_om.write_text(omega_proof, encoding="utf-8")
+
+            res_bv = td_cvd.verify_lean_counterexample(p_bv)
+            self.assertTrue(res_bv.verified, msg=f"bv_decide proof failed: {res_bv.errors}")
+            self.assertIn("bv_decide", res_bv.tactics_used)
+
+            res_om = td_cvd.verify_lean_counterexample(p_om)
+            self.assertTrue(res_om.verified, msg=f"omega proof failed: {res_om.errors}")
+            self.assertIn("omega", res_om.tactics_used)
+
+            # CLI validate --lean-proof succeeds on Static-Confirmed arithmetic/protocol advisory
+            adv = make_valid_advisory(
+                confidence="Static-Confirmed",
+                cwe="CWE-191",
+                component="src/ui_menu.c:467 (handle_arrow_up)",
+            )
+            pre_path = root / "TD-ADV-2026-099.preimage.json"
+            pre_path.write_text(json.dumps(adv, indent=2), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = td_cvd.main(["validate", str(pre_path), "--lean-proof", str(p_bv), "--json"])
+            self.assertEqual(rc, 0, msg=buf.getvalue())
+            self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+    def test_rejects_sorry_custom_axioms_mathlib_and_wrong_theorem_shape(self) -> None:
+        cases = {
+            "sorry_cheat": (
+                "abbrev Input := Nat\n"
+                "abbrev model (x : Input) : Nat := x\n"
+                "abbrev satisfies_preconditions (x : Input) : Prop := x < 5\n"
+                "abbrev violates_safety_spec (y : Input) : Prop := y > 10\n"
+                "theorem counterexample : ∃ input : Input, satisfies_preconditions input ∧ violates_safety_spec (model input) := by\n"
+                "  decide <|> sorry\n",
+                "sorry",
+            ),
+            "custom_axiom_cheat": (
+                "abbrev Input := Nat\n"
+                "abbrev model (x : Input) : Nat := x\n"
+                "abbrev satisfies_preconditions (x : Input) : Prop := x < 5\n"
+                "abbrev violates_safety_spec (y : Input) : Prop := y > 10\n"
+                "axiom bogus : ∃ input : Input, satisfies_preconditions input ∧ violates_safety_spec (model input)\n"
+                "theorem counterexample : ∃ input : Input, satisfies_preconditions input ∧ violates_safety_spec (model input) := by\n"
+                "  have _ : 1 = 1 := by decide\n"
+                "  exact bogus\n",
+                "axiom",
+            ),
+            "mathlib_import": (
+                "import Mathlib.Tactic\n"
+                "theorem counterexample : True := by decide\n",
+                "mathlib",
+            ),
+            "wrong_proposition_shape": (
+                "abbrev Input := Nat\n"
+                "theorem counterexample : ∃ n : Nat, n = 0 := ⟨0, by decide⟩\n",
+                "shape",
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx, (name, (src, expected_sub)) in enumerate(cases.items()):
+                with self.subTest(case=name):
+                    p = root / f"BadCase{idx}.lean"
+                    p.write_text(src, encoding="utf-8")
+                    res = td_cvd.verify_lean_counterexample(p)
+                    self.assertFalse(res.verified, msg=f"Expected rejection for {name}")
+                    joined = " | ".join(res.errors).lower()
+                    self.assertIn(expected_sub, joined, msg=f"Errors for {name}: {res.errors}")
+
+    def test_skips_lean_for_framework_wiring_and_enforces_emulation_when_requested(self) -> None:
+        wiring_adv = make_valid_advisory(
+            confidence="Static-Confirmed",
+            cwe="CWE-306",
+            component="conf/server.xml:231, webapps/App/WEB-INF/web.xml:88",
+            title="Unauthenticated Servlet Filter Bypass via Tomcat Context Descriptor",
+            summary="Tomcat deploys an unfiltered web context exposing an administrative servlet over HTTP.",
+            root_cause="conf/server.xml omits deployOnStartup=false while web-fragment.xml defines zero filters.",
+            reproduction="Inspect conf/server.xml:231 and confirm SecurityFilter is absent from the context.",
+            impact="Unauthenticated HTTP callers can invoke the servlet without session validation.",
+        )
+        self.assertEqual(td_cvd.classify_finding_domain(wiring_adv), "framework_wiring")
+
+        # 1. Passing --lean-proof on a framework/config/ACL/HTTP-wiring finding is rejected
+        good_proof = (
+            "abbrev Input := UInt8\n"
+            "abbrev model (x : Input) : UInt8 := x - 1\n"
+            "abbrev satisfies_preconditions (x : Input) : Prop := x = 0\n"
+            "abbrev violates_safety_spec (y : Input) : Prop := y ≥ 128\n"
+            "theorem counterexample : ∃ input : Input, satisfies_preconditions input ∧ violates_safety_spec (model input) := ⟨0, by decide⟩\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "ValidProof.lean"
+            p.write_text(good_proof, encoding="utf-8")
+            res_misapplied = td_cvd.validate_advisory(wiring_adv, lean_proof_path=p)
+            self.assertFalse(res_misapplied.ok)
+            self.assertTrue(
+                any("verified-emulation" in e.lower() for e in res_misapplied.errors),
+                msg=res_misapplied.errors,
+            )
+
+        # 2. Strict new-preimage mode requires Verified-Emulation (not Static-Confirmed) for framework/config/ACL/HTTP-wiring bugs
+        res_strict = td_cvd.validate_advisory(wiring_adv, require_emulation_on_wiring=True)
+        self.assertFalse(res_strict.ok)
+        self.assertTrue(any("verified-emulation" in e.lower() for e in res_strict.errors))
+
+        # Upgrading to Verified-Emulation with observed HTTP evidence passes strict gate without Lean
+        emu_wiring = copy.deepcopy(wiring_adv)
+        emu_wiring["confidence"] = "Verified-Emulation"
+        emu_wiring["reproduction"] = (
+            "Boot local container and send unauthenticated GET /Context/AdminServlet; "
+            "server returns HTTP 200 instead of HTTP 401."
+        )
+        res_emu = td_cvd.validate_advisory(emu_wiring, require_emulation_on_wiring=True)
+        self.assertTrue(res_emu.ok, msg=res_emu.errors)
 
 
 if __name__ == "__main__":
