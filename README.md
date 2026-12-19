@@ -59,4 +59,7 @@ python3 tools/td_cvd.py render private/TD-ADV-2026-001.preimage.json --out-dir d
 # Publish a verified advisory (freezes Day-0 preimage in advisories/ and appends post-commitment timeline to .md)
 python3 tools/td_cvd.py publish private/TD-ADV-2026-001.preimage.json --ledger-dir . \
   --event "2026-12-15: Vendor acknowledged report"
+
+# Audit repository ledger parity, published SHA-3-512 commitments, and 24-case anti-slop / OPSEC eval suite
+./scripts/run_evals.sh
 ```

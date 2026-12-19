@@ -29,10 +29,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run CVD CLI unit tests and ledger validation
+      - name: Run CVD unit tests, ledger cryptographic audit, and 24-case golden eval gate
         run: |
           set -euo pipefail
+          bash -n scripts/run_evals.sh
           python3 -m unittest discover -s tools -p "test_*.py" -v
           python3 -m pip install -e .
           td-cvd --help >/dev/null
-          python3 -c "import json; d = json.load(open('ledger.json')); assert isinstance(d, (dict, list))"
+          ruby -ryaml -e 'YAML.load_file("evals/promptfooconfig.yaml")'
+          ./scripts/run_evals.sh

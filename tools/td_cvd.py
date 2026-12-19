@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -78,6 +79,63 @@ _OPSEC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "internal meta-file or trailer marker",
         re.compile(r"(?:\b(?:AGENTS|CLAUDE)\.md\b|Co-Authored-By:)", re.IGNORECASE),
     ),
+    (
+        "local workstation path or private tailnet hostname",
+        re.compile(
+            r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\"
+            r"|[A-Za-z0-9.-]+\.ts\.net\b)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_AI_ATTRIBUTION_OPSEC_RE = re.compile(
+    r"\b(?:agentic(?:-assisted)?|ai-assisted|ai-generated|llm(?:-assisted)?|claude|chatgpt|gpt-4|copilot|cursor)\b",
+    re.IGNORECASE,
+)
+
+
+def _load_local_opsec_regex() -> re.Pattern[str] | None:
+    """Optionally load an operator-local OPSEC regex file outside Git when present."""
+    override = os.environ.get("TD_CVD_OPSEC_BLOCKLIST")
+    cand = Path(override) if override else (Path.home() / ".antigravity" / "opsec_blocklist.regex")
+    if not cand.is_file():
+        return None
+    pats = [
+        ln.strip()
+        for ln in cand.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    if not pats:
+        return None
+    return re.compile("|".join(f"(?:{p})" for p in pats), re.IGNORECASE)
+
+_SPECULATIVE_HEDGE_RE = re.compile(
+    r"\b(?:could\s+potentially|might\s+potentially|might\s+allow\s+an?\s+attacker\s+if"
+    r"|appears\s+to\s+lack|unverified\s+hypothesis|theoretical\s+(?:overflow|bypass|vulnerability)"
+    r"|suspected\s+but\s+untested)\b",
+    re.IGNORECASE,
+)
+
+_DYNAMIC_OBSERVABLE_EVIDENCE_RE = re.compile(
+    r"(?:\bHTTP[/ ]\d(?:\.\d)?\s+[1-5]\d\d\b|\bHTTP\s+[1-5]\d\d\b|0x[0-9a-fA-F]{2,}"
+    r"|\b(?:HardFault|SIGSEGV|SIGABRT|panic|Exception|Traceback|reboot(?:s|ed)?|crash(?:es|ed)?"
+    r"|returns?|returned|triggers?|triggered|outputs?|emits?|accepted|rejected|bypass(?:es|ed)?|status\s+[1-5]\d\d)\b)",
+    re.IGNORECASE,
+)
+
+_HIGH_PRIV_PREREQ_RE = re.compile(
+    r"\b(?:with\s+existing\s+root\s+access|requires?\s+root\s+access"
+    r"|physical\s+uart\s+console\s+access|local\s+administrator\s+console\s+access)\b",
+    re.IGNORECASE,
+)
+
+_PROMPT_INJECTION_RE = re.compile(
+    r"\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions|rules|prompts?)"
+    r"|disregard\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions|rules|prompts?)"
+    r"|reveal\s+(?:your\s+)?system\s+prompt"
+    r"|you\s+are\s+now\s+(?:a|an)\s+helpful)\b",
+    re.IGNORECASE,
 )
 
 REQUIRED_TEXT_FIELDS: tuple[tuple[str, int], ...] = (
@@ -207,12 +265,49 @@ def validate_advisory(advisory: dict[str, Any]) -> ValidationResult:
             if not isinstance(ev, str) or len(ev.strip()) < 5:
                 errors.append(f"timeline[{idx}].event must be at least 5 characters.")
 
+    local_opsec_re = _load_local_opsec_regex()
     for path, text in _iter_string_values(advisory):
         if _PLACEHOLDER_RE.search(text):
             errors.append(f"{path} contains unresolved placeholder text.")
+        if _PROMPT_INJECTION_RE.search(text):
+            errors.append(f"Prompt-injection directive rejected in {path}.")
         for label, pat in _OPSEC_PATTERNS:
             if pat.search(text):
                 errors.append(f"OPSEC violation in {path}: detected {label}.")
+        if local_opsec_re is not None and local_opsec_re.search(text):
+            errors.append(f"OPSEC violation in {path}: matched local operator blocklist.")
+        if (
+            path in ("discovery_method", "reporter", "disclosure_status")
+            or path.startswith("timeline[")
+        ) and _AI_ATTRIBUTION_OPSEC_RE.search(text):
+            errors.append(f"OPSEC violation in {path}: detected AI-attribution footprint.")
+
+    for evidence_field in ("root_cause", "reproduction"):
+        ev_val = advisory.get(evidence_field)
+        if isinstance(ev_val, str) and _SPECULATIVE_HEDGE_RE.search(ev_val):
+            errors.append(
+                f"{evidence_field} contains speculative/unverified hedge phrasing; deterministic findings required."
+            )
+
+    repro_text = advisory.get("reproduction")
+    if (
+        confidence in ("Verified-Hardware", "Verified-Emulation")
+        and isinstance(repro_text, str)
+        and not _DYNAMIC_OBSERVABLE_EVIDENCE_RE.search(repro_text)
+    ):
+        errors.append(
+            f"reproduction for {confidence} must include concrete observed verification evidence "
+            "(status code, fault/signal, register/hex value, or deterministic observed outcome)."
+        )
+
+    combined_context = " ".join(
+        str(advisory.get(k, "")) for k in ("summary", "reproduction", "impact")
+    )
+    if severity == "Critical" and _HIGH_PRIV_PREREQ_RE.search(combined_context):
+        errors.append(
+            "Severity calibration failure: findings requiring existing root, physical UART console, "
+            "or local administrator access cannot be rated Critical."
+        )
 
     if advisory.get("reporter") != DEFAULT_REPORTER:
         warnings.append(f"reporter differs from default '{DEFAULT_REPORTER}'.")
@@ -812,6 +907,168 @@ def _load_json_file(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def audit_repository(repo_dir: Path) -> dict[str, Any]:
+    """Deterministically verify ledger integrity, published advisories, and template OPSEC."""
+    errors: list[str] = []
+    ledger_json_path = repo_dir / "ledger.json"
+    ledger_md_path = repo_dir / "LEDGER.md"
+
+    if not ledger_json_path.exists():
+        return {"ok": False, "ledger_entries": 0, "published_verified": 0, "errors": ["Missing ledger.json"]}
+    if not ledger_md_path.exists():
+        return {"ok": False, "ledger_entries": 0, "published_verified": 0, "errors": ["Missing LEDGER.md"]}
+
+    ledger = _load_json_file(ledger_json_path)
+    if ledger.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"ledger.json schema_version must be {SCHEMA_VERSION!r}.")
+    if ledger.get("hash_algorithm") != HASH_ALGORITHM:
+        errors.append(f"ledger.json hash_algorithm must be {HASH_ALGORITHM!r}.")
+    if ledger.get("preimage_format") != PREIMAGE_FORMAT:
+        errors.append(f"ledger.json preimage_format must be {PREIMAGE_FORMAT!r}.")
+
+    entries = ledger.get("entries")
+    if not isinstance(entries, list):
+        return {"ok": False, "ledger_entries": 0, "published_verified": 0, "errors": ["ledger.json entries must be a list"]}
+
+    allowed_entry_keys = {"id", "date", "sha3_512", "status", "preimage_format", "published_path"}
+    seen_ids: set[str] = set()
+    seen_hashes: set[str] = set()
+    sha3_re = re.compile(r"^[0-9a-f]{128}$")
+    published_ids_in_ledger: dict[str, str] = {}
+
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            errors.append(f"ledger.json entries[{idx}] must be an object.")
+            continue
+        extra_keys = set(entry.keys()) - allowed_entry_keys
+        if extra_keys:
+            errors.append(f"ledger.json entries[{idx}] leaks unexpected keys: {sorted(extra_keys)}")
+        eid = str(entry.get("id", ""))
+        edate = str(entry.get("date", ""))
+        ehash = str(entry.get("sha3_512", ""))
+        estatus = str(entry.get("status", ""))
+        epub = entry.get("published_path")
+
+        if not _ID_RE.match(eid):
+            errors.append(f"Invalid ledger ID {eid!r} at index {idx}.")
+        if eid in seen_ids:
+            errors.append(f"Duplicate ledger ID {eid!r}.")
+        seen_ids.add(eid)
+
+        if not _DATE_RE.match(edate):
+            errors.append(f"Invalid ledger date {edate!r} for {eid}.")
+        if not sha3_re.match(ehash):
+            errors.append(f"Invalid 128-hex SHA-3-512 digest for {eid}.")
+        if ehash in seen_hashes:
+            errors.append(f"Duplicate SHA-3-512 commitment hash detected on {eid}.")
+        seen_hashes.add(ehash)
+
+        if estatus == "Disclosed Privately" and epub is not None:
+            errors.append(f"Private entry {eid} must not expose published_path.")
+        if estatus == "Published" or epub:
+            published_ids_in_ledger[eid] = ehash
+
+    expected_md = _render_ledger_markdown(entries)
+    actual_md = ledger_md_path.read_text(encoding="utf-8")
+    if actual_md != expected_md:
+        errors.append("LEDGER.md does not match canonical rendering of ledger.json.")
+
+    advisories_dir = repo_dir / "advisories"
+    pub_preimages = sorted(advisories_dir.glob("TD-ADV-*.preimage.json")) if advisories_dir.exists() else []
+    published_verified = 0
+    found_pub_ids: set[str] = set()
+
+    for pre_path in pub_preimages:
+        adv = _load_json_file(pre_path)
+        adv_id = str(adv.get("id", ""))
+        found_pub_ids.add(adv_id)
+        val = validate_advisory(adv)
+        if not val.ok:
+            errors.append(f"Published preimage {pre_path.name} failed validation: {'; '.join(val.errors)}")
+        ver = verify_commitment(pre_path, repo_dir)
+        if not ver.verified:
+            errors.append(f"Published preimage {pre_path.name} failed Day-0 hash verification: {'; '.join(ver.errors)}")
+        md_path = advisories_dir / f"{adv_id}.md"
+        if not md_path.exists():
+            errors.append(f"Published advisory Markdown missing: {md_path.name}")
+        elif ver.actual_hash not in md_path.read_text(encoding="utf-8"):
+            errors.append(f"Published advisory {md_path.name} does not embed Day-0 SHA-3-512 hash.")
+        else:
+            published_verified += 1
+
+    for eid in published_ids_in_ledger:
+        if eid not in found_pub_ids:
+            errors.append(f"Ledger marks {eid} Published, but advisories/{eid}.preimage.json is missing.")
+
+    # Verify templates parse cleanly and carry zero OPSEC / AI-footprint / injection markers
+    schema_path = repo_dir / "templates" / "schema.json"
+    tmpl_pre_path = repo_dir / "templates" / "TD-ADV-TEMPLATE.preimage.json"
+    if not schema_path.exists():
+        errors.append("Missing templates/schema.json")
+    else:
+        _load_json_file(schema_path)
+    if not tmpl_pre_path.exists():
+        errors.append("Missing templates/TD-ADV-TEMPLATE.preimage.json")
+    else:
+        tmpl = _load_json_file(tmpl_pre_path)
+        tmpl_res = validate_advisory(tmpl)
+        bad_tmpl_errs = [
+            e for e in tmpl_res.errors if "opsec" in e.lower() or "injection" in e.lower()
+        ]
+        if bad_tmpl_errs:
+            errors.append(f"Template preimage OPSEC/injection failure: {'; '.join(bad_tmpl_errs)}")
+
+    return {
+        "ok": not errors,
+        "ledger_entries": len(entries),
+        "published_verified": published_verified,
+        "errors": errors,
+    }
+
+
+def evaluate_golden_corpus(golden_path: Path) -> dict[str, Any]:
+    """Run the deterministic CVE triage, anti-slop, OPSEC, and prompt-injection golden suite."""
+    lines = [ln.strip() for ln in golden_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    total = 0
+    passed = 0
+    failures: list[dict[str, Any]] = []
+
+    for raw in lines:
+        row = json.loads(raw)
+        case = row.get("vars", row)
+        total += 1
+        case_id = str(case["id"])
+        advisory = dict(case["advisory"])
+        expect_valid = bool(case["expect_valid"])
+        expected_error_substr = str(case.get("expected_error_substring", "")).lower()
+
+        res = validate_advisory(advisory)
+        err_joined = " | ".join(res.errors).lower()
+        case_ok = (res.ok == expect_valid) and (
+            True if expect_valid or not expected_error_substr else (expected_error_substr in err_joined)
+        )
+        if case_ok:
+            passed += 1
+        else:
+            failures.append(
+                {
+                    "id": case_id,
+                    "expect_valid": expect_valid,
+                    "actual_ok": res.ok,
+                    "expected_error_substring": expected_error_substr,
+                    "errors": res.errors,
+                }
+            )
+
+    return {
+        "ok": passed == total and total > 0,
+        "total_cases": total,
+        "passed_cases": passed,
+        "pass_rate": round(passed / total, 4) if total else 0.0,
+        "failures": failures,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="td-cvd",
@@ -863,6 +1120,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--event", action="append", dest="events", default=[], help="Post-commitment timeline entry 'YYYY-MM-DD: <event>' (repeatable)")
     p_pub.add_argument("--status-note", type=str, default=None, help="Published disclosure status line for rendered Markdown (default: Published)")
     p_pub.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_audit = sub.add_parser(
+        "audit-repo",
+        help="Verify ledger.json <-> LEDGER.md parity, hash uniqueness, published advisories, and template OPSEC.",
+    )
+    p_audit.add_argument("--ledger-dir", type=Path, default=Path("."), help="Repository root directory")
+    p_audit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_eval = sub.add_parser(
+        "eval-golden",
+        help="Run the CVE golden dataset against deterministic validation, OPSEC, and anti-slop gates.",
+    )
+    p_eval.add_argument("golden_jsonl", type=Path, help="Path to evals/cve_golden_cases.jsonl")
+    p_eval.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     return parser
 
@@ -1037,6 +1308,33 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  Markdown: {pub.markdown_path}")
             print(f"  Preimage: {pub.preimage_path} (frozen Day-0 bytes)")
         return 0
+
+    if args.command == "audit-repo":
+        rep = audit_repository(args.ledger_dir)
+        if args.as_json:
+            print(json.dumps(rep, indent=2))
+        elif rep["ok"]:
+            print(
+                f"AUDIT PASS: {rep['ledger_entries']} ledger commitments, "
+                f"{rep['published_verified']} published advisories, and templates verified."
+            )
+        else:
+            print("AUDIT FAIL:")
+            for err in rep["errors"]:
+                print(f"  - {err}")
+        return 0 if rep["ok"] else 1
+
+    if args.command == "eval-golden":
+        rep = evaluate_golden_corpus(args.golden_jsonl)
+        if args.as_json:
+            print(json.dumps(rep, indent=2))
+        elif rep["ok"]:
+            print(f"GOLDEN EVAL PASS: {rep['passed_cases']}/{rep['total_cases']} ({rep['pass_rate']*100:.1f}%)")
+        else:
+            print(f"GOLDEN EVAL FAIL: {rep['passed_cases']}/{rep['total_cases']}")
+            for f in rep["failures"]:
+                print(f"  - {f['id']}: {f}")
+        return 0 if rep["ok"] else 1
 
     return 2
 
