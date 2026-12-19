@@ -6,7 +6,7 @@
 
 - **Do not** open Pull Requests, forks, or comments containing unpatched third-party vulnerabilities, proof-of-concept payloads, proprietary firmware excerpts, or uncoordinated disclosures.
 - Any unsolicited Pull Request containing third-party vulnerability details will be closed immediately without review to protect affected end users.
-- Independent researchers who discover vulnerabilities in third-party products should report them directly to the affected vendor's PSIRT, `CERT-Bund` (`certbund@bsi.bund.de`), or an authorized `CVE` Numbering Authority (`CNA`).
+- Independent researchers who discover vulnerabilities in third-party products should report them directly to the affected vendor's PSIRT, `BSI / CERT-Bund CVD` (`vulnerability@bsi.bund.de`), or an authorized `CVE` Numbering Authority (`CNA`).
 
 ## 2. Affected Vendor Coordination & Right of Reply
 
