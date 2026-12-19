@@ -14,7 +14,7 @@
   "cwe": "CWE-120",
   "severity": "High",
   "confidence": "Verified-Hardware",
-  "discovery_method": "Agentic-assisted analysis, verified by TinkeringDao Labs",
+  "discovery_method": "White-box static analysis and deterministic verification by TinkeringDao Labs",
   "reporter": "Vaisakhan Arackal Sanu — TinkeringDao Labs (@TinkeringDao)",
   "disclosure_status": "Private Coordinated Disclosure (unconditional, no embargo pressure)",
   "summary": "<2-3 sentences: what the bug is, where it lives, and why it matters in this threat model.>",

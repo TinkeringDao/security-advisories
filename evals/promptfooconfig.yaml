@@ -1,0 +1,21 @@
+description: "TinkeringDao CVD Advisory Quality, OPSEC & Anti-Slop Red-Team Matrix"
+
+prompts:
+  - "{{id}}"
+
+providers:
+  - id: "file://promptfoo_provider.py"
+    label: "td-cvd-deterministic-gate"
+    config:
+      mode: "deterministic"
+  - id: "file://promptfoo_provider.py"
+    label: "td-cvd-plus-local-llm-triager"
+    config:
+      mode: "local-llm"
+
+tests: "file://cve_golden_cases.jsonl"
+
+defaultTest:
+  assert:
+    - type: python
+      value: "file://promptfoo_assert.py"
