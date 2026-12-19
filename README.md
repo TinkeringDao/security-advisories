@@ -48,6 +48,7 @@ security-advisories/
 ├── SECURITY.md        # Confidential PSIRT & tooling vulnerability channels
 ├── CONTRIBUTING.md    # First-party archive & vendor right-of-reply policy
 ├── advisories/        # Published advisories (TD-ADV-YYYY-NNN.md + .preimage.json)
+├── proofs/            # Standalone zero-Mathlib Lean 4 counterexample proofs (bv_decide / omega / decide)
 ├── templates/         # Standardized advisory template and JSON Schema
 ├── tools/             # Zero-dependency Python CLI (td_cvd.py + unit tests)
 ├── evals/             # 24-case deterministic & local-LLM advisory validation corpus
@@ -67,8 +68,11 @@ python3 tools/td_cvd.py validate advisories/TD-ADV-2026-006.preimage.json
 # Verify a published preimage against its immutable Day-0 SHA-3-512 ledger commitment
 python3 tools/td_cvd.py verify advisories/TD-ADV-2026-006.preimage.json --ledger-dir .
 
-# Audit full ledger parity (ledger.json <-> LEDGER.md), hash uniqueness, and all published preimages
-python3 tools/td_cvd.py audit-repo --ledger-dir .
+# Audit full ledger parity (ledger.json <-> LEDGER.md), hash uniqueness, Lean 4 counterexamples, and published preimages
+python3 tools/td_cvd.py audit-repo --ledger-dir . --require-lean
+
+# Verify an optional standalone zero-Mathlib Lean 4 counterexample proof (bv_decide / omega / decide + leanchecker)
+python3 tools/td_cvd.py verify-lean proofs/EmbeddedParserUnderflow.lean
 
 # Record an anonymized Day-0 SHA-3-512 commitment in ledger.json + LEDGER.md
 python3 tools/td_cvd.py commit-hash private/TD-ADV-2026-001.preimage.json --ledger-dir .

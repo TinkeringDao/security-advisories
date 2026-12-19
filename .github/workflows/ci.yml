@@ -29,10 +29,36 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run CVD unit tests, ledger cryptographic audit, and 24-case golden eval gate
+      - name: Cache standalone Lean 4 v4.37.1 toolchain
+        id: cache-lean
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lean-4.37.1
+          key: lean4-linux-x86_64-v4.37.1-dd354d8f1241
+
+      - name: Install SHA-256 verified standalone Lean 4 v4.37.1 toolchain
+        run: |
+          set -euo pipefail
+          LEAN_DIR="${RUNNER_TEMP}/lean-4.37.1"
+          if [[ ! -x "${LEAN_DIR}/bin/lean" || ! -x "${LEAN_DIR}/bin/leanchecker" ]]; then
+            LEAN_VERSION="4.37.1"
+            LEAN_SHA256="dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1"
+            ARCHIVE="${RUNNER_TEMP}/lean-${LEAN_VERSION}-linux.tar.zst"
+            curl -fsSL -o "${ARCHIVE}" \
+              "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+            echo "${LEAN_SHA256}  ${ARCHIVE}" | sha256sum -c -
+            rm -rf "${LEAN_DIR}"
+            mkdir -p "${LEAN_DIR}"
+            tar --zstd -xf "${ARCHIVE}" -C "${LEAN_DIR}" --strip-components=1
+            rm -f "${ARCHIVE}"
+          fi
+          echo "${LEAN_DIR}/bin" >> "${GITHUB_PATH}"
+
+      - name: Run CVD unit tests, Lean 4 counterexample gate, ledger audit, and golden eval gate
         run: |
           set -euo pipefail
           bash -n scripts/run_evals.sh
+          lean --version
           python3 -m unittest discover -s tools -p "test_*.py" -v
           python3 -m pip install -e .
           td-cvd --help >/dev/null

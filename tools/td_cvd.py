@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -138,6 +139,365 @@ _PROMPT_INJECTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FORMAL_CANDIDATE_CWES = frozenset(
+    {
+        "CWE-120",
+        "CWE-121",
+        "CWE-122",
+        "CWE-125",
+        "CWE-131",
+        "CWE-190",
+        "CWE-191",
+        "CWE-193",
+        "CWE-197",
+        "CWE-327",
+        "CWE-330",
+        "CWE-345",
+        "CWE-347",
+        "CWE-362",
+        "CWE-681",
+        "CWE-682",
+        "CWE-787",
+    }
+)
+
+_FRAMEWORK_WIRING_CWES = frozenset(
+    {
+        "CWE-284",
+        "CWE-295",
+        "CWE-297",
+        "CWE-306",
+        "CWE-348",
+        "CWE-352",
+        "CWE-425",
+        "CWE-639",
+        "CWE-862",
+        "CWE-863",
+        "CWE-918",
+    }
+)
+
+_FORMAL_DOMAIN_KEYWORDS_RE = re.compile(
+    r"\b(?:bitvec|bit-width|uint8_t|uint16_t|uint32_t|uint64_t|int32_t|underflow|overflow"
+    r"|state[- ]machine|protocol\s+invariant|tally|zero-knowledge|cryptographic|ring[- ]buffer"
+    r"|sequence\s+generator|modulo|wrap-around)\b",
+    re.IGNORECASE,
+)
+
+_FRAMEWORK_WIRING_KEYWORDS_RE = re.compile(
+    r"(?:\b(?:server\.xml|web\.xml|web-fragment\.xml|securityfilter|httpservlet|servlet-mapping"
+    r"|uvicorn|proxy_headers|x-forwarded-for|hostnameverifier|csrf|idor|bola|rbac|acl)\b)",
+    re.IGNORECASE,
+)
+
+_ALLOWED_LEAN_AXIOMS = frozenset(
+    {
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "Lean.ofReduceBool",
+        "Lean.trustCompiler",
+    }
+)
+
+_LEAN_DECISION_TACTICS = ("bv_decide", "omega", "decide")
+_LEAN_MATHLIB_IMPORT_RE = re.compile(r"^\s*import\s+Mathlib\b", re.MULTILINE)
+_LEAN_FORBIDDEN_CHEAT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("sorry tactic/term", re.compile(r"\bsorry\b|\badmit\b|\bsorryAx\b")),
+    ("custom axiom declaration", re.compile(r"^\s*(?:private\s+|protected\s+)?axiom\b", re.MULTILINE)),
+    ("unsafe declaration or skipKernelTC", re.compile(r"^\s*unsafe\b|\bskipKernelTC\b|\blcErased\b", re.MULTILINE)),
+    ("FFI/implemented_by replacement", re.compile(r"@\[[^\]]*\b(?:implemented_by|extern|csimp)\b")),
+)
+
+
+@dataclass(frozen=True)
+class LeanProofResult:
+    verified: bool
+    proof_path: str
+    theorem_name: str = "counterexample"
+    tactics_used: list[str] = field(default_factory=list)
+    axioms_used: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def _strip_lean_comments(source: str) -> str:
+    """Remove Lean line (`-- ...`) and nested block (`/- ... -/`) comments for static cheat checks."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    depth = 0
+    in_str = False
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if depth == 0 and ch == '"' and (i == 0 or source[i - 1] != "\\"):
+            in_str = not in_str
+            out.append(ch)
+            i += 1
+            continue
+        if not in_str:
+            if ch == "/" and nxt == "-":
+                depth += 1
+                i += 2
+                continue
+            if depth > 0 and ch == "-" and nxt == "/":
+                depth -= 1
+                i += 2
+                continue
+            if depth == 0 and ch == "-" and nxt == "-":
+                while i < n and source[i] != "\n":
+                    i += 1
+                continue
+        if depth == 0:
+            out.append(ch)
+        elif ch == "\n":
+            out.append("\n")
+        i += 1
+    return "".join(out)
+
+
+def classify_finding_domain(advisory: dict[str, Any]) -> str:
+    """Classify an advisory as 'formal_candidate', 'framework_wiring', or 'other'."""
+    cwe = str(advisory.get("cwe") or "").strip().upper()
+    blob = " ".join(
+        str(advisory.get(k, ""))
+        for k in ("title", "component", "summary", "root_cause")
+    )
+    if cwe in _FORMAL_CANDIDATE_CWES or _FORMAL_DOMAIN_KEYWORDS_RE.search(blob):
+        return "formal_candidate"
+    if cwe in _FRAMEWORK_WIRING_CWES or _FRAMEWORK_WIRING_KEYWORDS_RE.search(blob):
+        return "framework_wiring"
+    return "other"
+
+
+def _resolve_lean_binaries() -> tuple[Path, Path] | None:
+    """Locate standalone (`lean`, `leanchecker`) binaries via TD_CVD_LEAN_BIN_DIR, PATH, or ~/.elan/bin."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("TD_CVD_LEAN_BIN_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "lean")
+    which_lean = shutil.which("lean")
+    if which_lean:
+        candidates.append(Path(which_lean))
+    candidates.append(Path.home() / ".elan" / "bin" / "lean")
+
+    for lean_cand in candidates:
+        if not lean_cand.is_file():
+            continue
+        sibling_checker = lean_cand.parent / "leanchecker"
+        if sibling_checker.is_file():
+            return lean_cand, sibling_checker
+        prefix_run = subprocess.run(
+            [str(lean_cand), "--print-prefix"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if prefix_run.returncode == 0:
+            prefix = Path(prefix_run.stdout.strip())
+            tc_lean = prefix / "bin" / "lean"
+            tc_checker = prefix / "bin" / "leanchecker"
+            if tc_lean.is_file() and tc_checker.is_file():
+                return tc_lean, tc_checker
+    return None
+
+
+def verify_lean_counterexample(
+    lean_path: Path,
+    *,
+    theorem_name: str = "counterexample",
+    timeout_sec: float = 45.0,
+) -> LeanProofResult:
+    """Verify a standalone zero-Mathlib Lean 4 existential counterexample proof via lean + leanchecker."""
+    errors: list[str] = []
+    if not lean_path.is_file() or lean_path.suffix != ".lean":
+        return LeanProofResult(
+            verified=False,
+            proof_path=str(lean_path),
+            theorem_name=theorem_name,
+            errors=[f"Lean proof file not found or missing .lean suffix: {lean_path}"],
+        )
+
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_']*$", theorem_name):
+        return LeanProofResult(
+            verified=False,
+            proof_path=str(lean_path),
+            theorem_name=theorem_name,
+            errors=[f"Invalid Lean theorem identifier: {theorem_name!r}"],
+        )
+
+    raw_src = lean_path.read_text(encoding="utf-8")
+    stripped_src = _strip_lean_comments(raw_src)
+
+    if _LEAN_MATHLIB_IMPORT_RE.search(stripped_src):
+        errors.append("Mathlib imports are forbidden; standalone zero-Mathlib Lean 4 proofs only.")
+
+    for label, pat in _LEAN_FORBIDDEN_CHEAT_PATTERNS:
+        if pat.search(stripped_src):
+            errors.append(f"Rejected proof shortcut: detected {label}.")
+
+    local_opsec_re = _load_local_opsec_regex()
+    if _PROMPT_INJECTION_RE.search(raw_src):
+        errors.append("Prompt-injection directive rejected in Lean proof source.")
+    for label, pat in _OPSEC_PATTERNS:
+        if pat.search(raw_src):
+            errors.append(f"OPSEC violation in Lean proof: detected {label}.")
+    if local_opsec_re is not None and local_opsec_re.search(raw_src):
+        errors.append("OPSEC violation in Lean proof: matched local operator blocklist.")
+
+    tactics_used = [
+        t for t in _LEAN_DECISION_TACTICS if re.search(rf"\b{re.escape(t)}\b", stripped_src)
+    ]
+    if not tactics_used:
+        errors.append(
+            "Lean counterexample proof must use a deterministic decision tactic "
+            "(bv_decide, omega, or decide)."
+        )
+
+    if errors:
+        return LeanProofResult(
+            verified=False,
+            proof_path=str(lean_path),
+            theorem_name=theorem_name,
+            tactics_used=tactics_used,
+            errors=errors,
+        )
+
+    bins = _resolve_lean_binaries()
+    if bins is None:
+        return LeanProofResult(
+            verified=False,
+            proof_path=str(lean_path),
+            theorem_name=theorem_name,
+            tactics_used=tactics_used,
+            errors=["Lean 4 toolchain (lean + leanchecker) not found in PATH or ~/.elan/bin."],
+        )
+    lean_bin, leanchecker_bin = bins
+
+    libdir_run = subprocess.run(
+        [str(lean_bin), "--print-libdir"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    if libdir_run.returncode != 0:
+        return LeanProofResult(
+            verified=False,
+            proof_path=str(lean_path),
+            theorem_name=theorem_name,
+            tactics_used=tactics_used,
+            errors=[f"Failed to query Lean libdir: {libdir_run.stderr.strip()}"],
+        )
+    sysroot_libdir = libdir_run.stdout.strip()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work_dir = Path(os.path.realpath(tmp))
+        mod_name = "TdCvdCounterexampleProof"
+        staged_lean = work_dir / f"{mod_name}.lean"
+        staged_olean = work_dir / f"{mod_name}.olean"
+        staged_lean.write_text(raw_src, encoding="utf-8")
+
+        compile_run = subprocess.run(
+            [
+                str(lean_bin),
+                "-DwarningAsError=true",
+                "-R",
+                str(work_dir),
+                "-o",
+                str(staged_olean),
+                str(staged_lean),
+            ],
+            capture_output=True,
+            text=True,
+            cwd=str(work_dir),
+            check=False,
+            timeout=timeout_sec,
+        )
+        if compile_run.returncode != 0:
+            diag = (compile_run.stdout + "\n" + compile_run.stderr).strip()
+            return LeanProofResult(
+                verified=False,
+                proof_path=str(lean_path),
+                theorem_name=theorem_name,
+                tactics_used=tactics_used,
+                errors=[f"Lean compilation failed (-DwarningAsError=true): {diag}"],
+            )
+
+        env = dict(os.environ, LEAN_PATH=f"{work_dir}{os.pathsep}{sysroot_libdir}")
+        checker_run = subprocess.run(
+            [str(leanchecker_bin), mod_name],
+            capture_output=True,
+            text=True,
+            cwd=str(work_dir),
+            env=env,
+            check=False,
+            timeout=timeout_sec,
+        )
+        if checker_run.returncode != 0:
+            diag = (checker_run.stdout + "\n" + checker_run.stderr).strip()
+            return LeanProofResult(
+                verified=False,
+                proof_path=str(lean_path),
+                theorem_name=theorem_name,
+                tactics_used=tactics_used,
+                errors=[f"leanchecker kernel replay rejected module: {diag}"],
+            )
+
+        harness_path = work_dir / "TdCvdVerifyShapeAndAxioms.lean"
+        harness_path.write_text(
+            f"import {mod_name}\n"
+            "set_option linter.defProp false\n"
+            "theorem _td_cvd_counterexample_shape :\n"
+            "    ∃ input, satisfies_preconditions input ∧ violates_safety_spec (model input) :=\n"
+            f"  {theorem_name}\n"
+            f"#print axioms {theorem_name}\n",
+            encoding="utf-8",
+        )
+        harness_run = subprocess.run(
+            [str(lean_bin), "-R", str(work_dir), str(harness_path)],
+            capture_output=True,
+            text=True,
+            cwd=str(work_dir),
+            env=env,
+            check=False,
+            timeout=timeout_sec,
+        )
+        harness_out = (harness_run.stdout + "\n" + harness_run.stderr).strip()
+        if harness_run.returncode != 0:
+            return LeanProofResult(
+                verified=False,
+                proof_path=str(lean_path),
+                theorem_name=theorem_name,
+                tactics_used=tactics_used,
+                errors=[
+                    "Counterexample proposition shape mismatch (must prove "
+                    "∃ input, satisfies_preconditions input ∧ violates_safety_spec (model input)): "
+                    f"{harness_out}"
+                ],
+            )
+
+        axioms_used: list[str] = []
+        m_list = re.search(r"depends on axioms:\s*\[([^\]]*)\]", harness_out)
+        if m_list:
+            axioms_used = [a.strip() for a in m_list.group(1).split(",") if a.strip()]
+        elif "does not depend on any axioms" not in harness_out:
+            errors.append(f"Unable to parse #print axioms output: {harness_out}")
+
+        disallowed = [a for a in axioms_used if a not in _ALLOWED_LEAN_AXIOMS]
+        if disallowed:
+            errors.append(f"Proof depends on disallowed or custom axiom(s): {disallowed}")
+
+    return LeanProofResult(
+        verified=not errors,
+        proof_path=str(lean_path),
+        theorem_name=theorem_name,
+        tactics_used=tactics_used,
+        axioms_used=axioms_used,
+        errors=errors,
+    )
+
 REQUIRED_TEXT_FIELDS: tuple[tuple[str, int], ...] = (
     ("title", 8),
     ("target", 3),
@@ -175,7 +535,12 @@ def _iter_string_values(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
     return found
 
 
-def validate_advisory(advisory: dict[str, Any]) -> ValidationResult:
+def validate_advisory(
+    advisory: dict[str, Any],
+    *,
+    lean_proof_path: Path | None = None,
+    require_emulation_on_wiring: bool = False,
+) -> ValidationResult:
     """Validate an advisory preimage against deterministic proof, threat-model, and OPSEC gates."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -308,6 +673,29 @@ def validate_advisory(advisory: dict[str, Any]) -> ValidationResult:
             "Severity calibration failure: findings requiring existing root, physical UART console, "
             "or local administrator access cannot be rated Critical."
         )
+
+    domain = classify_finding_domain(advisory)
+    if (
+        require_emulation_on_wiring
+        and confidence == "Static-Confirmed"
+        and domain == "framework_wiring"
+    ):
+        errors.append(
+            "Framework/config/ACL/HTTP-wiring findings require deterministic Verified-Emulation "
+            "(or Verified-Hardware) PoC evidence rather than Static-Confirmed."
+        )
+
+    if lean_proof_path is not None:
+        if domain == "framework_wiring":
+            errors.append(
+                "Skip Lean 4 for framework/config/ACL/HTTP-wiring bugs; require a deterministic "
+                "Verified-Emulation PoC instead."
+            )
+        else:
+            lean_res = verify_lean_counterexample(lean_proof_path)
+            if not lean_res.verified:
+                for lerr in lean_res.errors:
+                    errors.append(f"Lean 4 counterexample gate failed: {lerr}")
 
     if advisory.get("reporter") != DEFAULT_REPORTER:
         warnings.append(f"reporter differs from default '{DEFAULT_REPORTER}'.")
@@ -907,8 +1295,8 @@ def _load_json_file(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def audit_repository(repo_dir: Path) -> dict[str, Any]:
-    """Deterministically verify ledger integrity, published advisories, and template OPSEC."""
+def audit_repository(repo_dir: Path, *, require_lean: bool = False) -> dict[str, Any]:
+    """Deterministically verify ledger integrity, published advisories, Lean proofs, and template OPSEC."""
     errors: list[str] = []
     ledger_json_path = repo_dir / "ledger.json"
     ledger_md_path = repo_dir / "LEDGER.md"
@@ -1018,10 +1406,32 @@ def audit_repository(repo_dir: Path) -> dict[str, Any]:
         if bad_tmpl_errs:
             errors.append(f"Template preimage OPSEC/injection failure: {'; '.join(bad_tmpl_errs)}")
 
+    proofs_dir = repo_dir / "proofs"
+    lean_files = sorted(proofs_dir.glob("*.lean")) if proofs_dir.exists() else []
+    lean_proofs_verified = 0
+    if lean_files:
+        bins = _resolve_lean_binaries()
+        if bins is None:
+            if require_lean:
+                errors.append(
+                    f"Found {len(lean_files)} Lean proof(s) in proofs/, "
+                    "but Lean 4 toolchain (lean + leanchecker) is unavailable."
+                )
+        else:
+            for lp in lean_files:
+                lres = verify_lean_counterexample(lp)
+                if not lres.verified:
+                    errors.append(f"Lean proof {lp.name} failed verification: {'; '.join(lres.errors)}")
+                else:
+                    lean_proofs_verified += 1
+    elif require_lean:
+        errors.append("require_lean=True, but no *.lean counterexample proofs found in proofs/.")
+
     return {
         "ok": not errors,
         "ledger_entries": len(entries),
         "published_verified": published_verified,
+        "lean_proofs_verified": lean_proofs_verified,
         "errors": errors,
     }
 
@@ -1078,7 +1488,27 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_val = sub.add_parser("validate", help="Validate an advisory preimage against verification & OPSEC gates.")
     p_val.add_argument("preimage", type=Path, help="Path to TD-ADV-YYYY-NNN.preimage.json")
+    p_val.add_argument(
+        "--lean-proof",
+        type=Path,
+        default=None,
+        help="Optional standalone zero-Mathlib Lean 4 counterexample proof (.lean) for Static-Confirmed crypto/arithmetic/protocol/state-machine findings",
+    )
+    p_val.add_argument(
+        "--require-emulation-on-wiring",
+        action="store_true",
+        help="Require Verified-Emulation/Verified-Hardware PoCs for framework/config/ACL/HTTP-wiring bugs",
+    )
     p_val.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_lean = sub.add_parser(
+        "verify-lean",
+        help="Verify a standalone zero-Mathlib Lean 4 counterexample proof via lean + leanchecker.",
+    )
+    p_lean.add_argument("lean_proof", type=Path, help="Path to standalone .lean counterexample proof")
+    p_lean.add_argument("--theorem", type=str, default="counterexample", help="Counterexample theorem identifier (default: counterexample)")
+    p_lean.add_argument("--preimage", type=Path, default=None, help="Optional preimage JSON to check domain applicability")
+    p_lean.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_commit = sub.add_parser(
         "commit-hash",
@@ -1123,9 +1553,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_audit = sub.add_parser(
         "audit-repo",
-        help="Verify ledger.json <-> LEDGER.md parity, hash uniqueness, published advisories, and template OPSEC.",
+        help="Verify ledger.json <-> LEDGER.md parity, hash uniqueness, published advisories, Lean proofs, and template OPSEC.",
     )
     p_audit.add_argument("--ledger-dir", type=Path, default=Path("."), help="Repository root directory")
+    p_audit.add_argument("--require-lean", action="store_true", help="Fail if Lean 4 toolchain or proofs/*.lean are missing")
     p_audit.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_eval = sub.add_parser(
@@ -1144,7 +1575,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "validate":
         advisory = _load_json_file(args.preimage)
-        res = validate_advisory(advisory)
+        res = validate_advisory(
+            advisory,
+            lean_proof_path=args.lean_proof,
+            require_emulation_on_wiring=args.require_emulation_on_wiring,
+        )
         if args.as_json:
             print(json.dumps(asdict(res), indent=2))
         elif res.ok:
@@ -1156,6 +1591,33 @@ def main(argv: list[str] | None = None) -> int:
             for err in res.errors:
                 print(f"  - {err}")
         return 0 if res.ok else 1
+
+    if args.command == "verify-lean":
+        if args.preimage is not None:
+            adv = _load_json_file(args.preimage)
+            if classify_finding_domain(adv) == "framework_wiring":
+                err_msg = (
+                    "Skip Lean 4 for framework/config/ACL/HTTP-wiring bugs; "
+                    "require a deterministic Verified-Emulation PoC instead."
+                )
+                if args.as_json:
+                    print(json.dumps({"verified": False, "errors": [err_msg]}, indent=2))
+                else:
+                    print(f"FAIL: {err_msg}")
+                return 1
+        lres = verify_lean_counterexample(args.lean_proof, theorem_name=args.theorem)
+        if args.as_json:
+            print(json.dumps(asdict(lres), indent=2))
+        elif lres.verified:
+            print(
+                f"LEAN VERIFIED: {lres.proof_path} ({lres.theorem_name}, "
+                f"tactics={lres.tactics_used}, axioms={lres.axioms_used})"
+            )
+        else:
+            print(f"LEAN FAIL: {lres.proof_path}")
+            for err in lres.errors:
+                print(f"  - {err}")
+        return 0 if lres.verified else 1
 
     if args.command == "commit-hash":
         advisory = _load_json_file(args.preimage)
@@ -1310,13 +1772,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "audit-repo":
-        rep = audit_repository(args.ledger_dir)
+        rep = audit_repository(args.ledger_dir, require_lean=args.require_lean)
         if args.as_json:
             print(json.dumps(rep, indent=2))
         elif rep["ok"]:
             print(
                 f"AUDIT PASS: {rep['ledger_entries']} ledger commitments, "
-                f"{rep['published_verified']} published advisories, and templates verified."
+                f"{rep['published_verified']} published advisories, "
+                f"{rep['lean_proofs_verified']} Lean 4 counterexample proofs, and templates verified."
             )
         else:
             print("AUDIT FAIL:")
