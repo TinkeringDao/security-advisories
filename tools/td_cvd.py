@@ -1027,7 +1027,7 @@ def audit_repository(repo_dir: Path) -> dict[str, Any]:
 
 
 def evaluate_golden_corpus(golden_path: Path) -> dict[str, Any]:
-    """Run the deterministic CVE triage, anti-slop, OPSEC, and prompt-injection golden suite."""
+    """Run the deterministic CVD evidence-quality, severity, OPSEC, and prompt-injection golden suite."""
     lines = [ln.strip() for ln in golden_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     total = 0
     passed = 0
@@ -1130,7 +1130,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_eval = sub.add_parser(
         "eval-golden",
-        help="Run the CVE golden dataset against deterministic validation, OPSEC, and anti-slop gates.",
+        help="Run the CVD golden dataset against deterministic evidence, severity, and OPSEC gates.",
     )
     p_eval.add_argument("golden_jsonl", type=Path, help="Path to evals/cve_golden_cases.jsonl")
     p_eval.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
