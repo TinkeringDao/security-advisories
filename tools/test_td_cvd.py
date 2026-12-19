@@ -161,7 +161,7 @@ class ValidateAdvisoryTests(unittest.TestCase):
         ok_res = td_cvd.validate_advisory(allowed_target)
         self.assertTrue(ok_res.ok, msg=f"Unexpected rejection: {ok_res.errors}")
 
-    def test_rejects_speculative_slop_missing_dynamic_evidence_severity_inflation_and_prompt_injection(self) -> None:
+    def test_rejects_speculative_claims_missing_dynamic_evidence_severity_inflation_and_prompt_injection(self) -> None:
         # 1. Speculative hedge language in root_cause or reproduction
         speculative = make_valid_advisory(
             root_cause="The parser could potentially allow buffer corruption if length is unchecked."

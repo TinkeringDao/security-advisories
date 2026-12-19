@@ -1,4 +1,4 @@
-description: "TinkeringDao CVD Advisory Quality, OPSEC & Anti-Slop Red-Team Matrix"
+description: "TinkeringDao CVD Advisory Evidence Quality, Severity Calibration & OPSEC Matrix"
 
 prompts:
   - "{{id}}"
