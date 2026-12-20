@@ -162,6 +162,30 @@
       "status": "Disclosed Privately",
       "preimage_format": "canonical-json-v1",
       "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-021",
+      "date": "2026-12-20",
+      "sha3_512": "b1573b132792bbe980c522c83fb9a2a3c8e702a7a53c5f179299b76de39cb0fa2e26e6cb05fd3673bd2de89e132564a2c94cfd7c97d30e17f2c51e7da951674d",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-022",
+      "date": "2026-12-20",
+      "sha3_512": "06650847cb32cbddbfc4ed602f5de962864c26cb64a13409e4a9d0f223b7133c450876b0b4dc88fa5af0df93ca10cdd795388ac5477a36701cab3e7673aa24cb",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-023",
+      "date": "2026-12-20",
+      "sha3_512": "6cf3072c5d2082888d2000c022d5180152bdc0dbf6826e8357f00dc5523ad56c39c336d79c6284c0b14ca684894eb31e244761e52aee208c8b41a495fac59b31",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
     }
   ]
 }
