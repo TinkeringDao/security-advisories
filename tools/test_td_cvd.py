@@ -463,7 +463,7 @@ class RenderAndCliTests(unittest.TestCase):
             td_cvd.record_commitment(adv, root, date="2026-12-08")
             src = root / "src.preimage.json"
             src.write_text(json.dumps(adv, indent=2), encoding="utf-8")
-            td_cvd.publish_advisory(src, root)
+            td_cvd.publish_advisory(src, root, status_note="Published (Fixed in VendorX v1.4.3)")
 
             clean_rep = td_cvd.audit_repository(root)
             self.assertTrue(clean_rep["ok"], msg=clean_rep["errors"])
@@ -626,6 +626,58 @@ theorem counterexample : ∃ input : Input, satisfies_preconditions input ∧ vi
         )
         res_emu = td_cvd.validate_advisory(emu_wiring, require_emulation_on_wiring=True)
         self.assertTrue(res_emu.ok, msg=res_emu.errors)
+
+    def test_embargo_gate_blocks_early_publish_and_orphan_md(self) -> None:
+        from datetime import date as _date
+        import shutil
+
+        adv = make_valid_advisory(id="TD-ADV-2026-991")
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(repo_root / "templates", root / "templates")
+            pre_path = root / "TD-ADV-2026-991.preimage.json"
+            pre_path.write_text(json.dumps(adv, indent=2), encoding="utf-8")
+            td_cvd.record_commitment(adv, root, date="2026-12-20")
+
+            # 1. Premature publish (< 90 days, no fix, no vendor approval) MUST fail
+            with self.assertRaises(ValueError) as ctx:
+                td_cvd.publish_advisory(
+                    pre_path,
+                    root,
+                    today=_date(2026, 12, 26),
+                )
+            self.assertIn("Embargo lock blocked", str(ctx.exception))
+
+            # 2. Orphan markdown in advisories/ while ledger is Disclosed Privately MUST fail audit_repository
+            (root / "advisories").mkdir(parents=True, exist_ok=True)
+            orphan_md = root / "advisories" / "TD-ADV-2026-991.md"
+            orphan_md.write_text("# Premature leak\n", encoding="utf-8")
+            rep_orphan = td_cvd.audit_repository(root)
+            self.assertFalse(rep_orphan["ok"])
+            self.assertTrue(any("Embargo violation" in e for e in rep_orphan["errors"]), rep_orphan["errors"])
+            orphan_md.unlink()
+
+            # 3. Publish WITH released fix note succeeds and passes audit_repository
+            pub = td_cvd.publish_advisory(
+                pre_path,
+                root,
+                status_note="Published (Fixed in VendorApp v2.1.0)",
+                post_events=["2026-12-25: Patched in v2.1.0 (commit abc1234)"],
+                today=_date(2026, 12, 26),
+            )
+            self.assertTrue(pub.markdown_path.exists())
+            rep_ok = td_cvd.audit_repository(root)
+            self.assertTrue(rep_ok["ok"], rep_ok["errors"])
+
+            # 4. Elapsed 90-day window passes check_embargo_clearance even without fix note
+            errs_90 = td_cvd.check_embargo_clearance(
+                "TD-ADV-2026-991",
+                "2026-12-20",
+                "# Advisory without fix yet\n",
+                today=_date(2027, 3, 21),
+            )
+            self.assertEqual(errs_90, [])
 
 
 if __name__ == "__main__":
