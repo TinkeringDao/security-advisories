@@ -218,6 +218,22 @@
       "status": "Disclosed Privately",
       "preimage_format": "canonical-json-v1",
       "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-028",
+      "date": "2026-12-26",
+      "sha3_512": "a500c2d03a1be892311fc5c360f89672d1845878050cd9274be8722a04f80c42e7594e23039db1cfebade66f59344e13f87e8dc37bd253fa77aca7d68d388f62",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-029",
+      "date": "2026-12-26",
+      "sha3_512": "3f890fa0a71a5608e20d48378f13dff712d938151a98b615b2cec855af84724cfaebb8eaa207ac4f9218800c94ff1ad4c664410152d5de357bb0d9e0588f1611",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
     }
   ]
 }
