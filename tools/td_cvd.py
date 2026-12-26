@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import date as _date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1239,6 +1239,46 @@ def _parse_post_events(raw_events: list[str] | None) -> list[dict[str, str]]:
     return parsed
 
 
+DEFAULT_EMBARGO_DAYS = 90
+
+_FIX_EVIDENCE_RE = re.compile(
+    r"(?:fixed\s+in|patched\s+in|resolved\s+in|released\s+in|mitigated\s+in|"
+    r"vendor[- ]approved\s+disclosure\s*:|\bPR\s*#\d+|\bcommit\s+[0-9a-f]{7,40}\b)",
+    re.IGNORECASE,
+)
+
+
+def check_embargo_clearance(
+    advisory_id: str,
+    ledger_date: str,
+    markdown_text: str,
+    *,
+    today: _date | None = None,
+    embargo_days: int = DEFAULT_EMBARGO_DAYS,
+    vendor_approved: bool = False,
+) -> list[str]:
+    """Enforce CVD embargo clearance before public disclosure in advisories/."""
+    if vendor_approved:
+        return []
+    if _FIX_EVIDENCE_RE.search(markdown_text or ""):
+        return []
+    try:
+        day0 = _date.fromisoformat(ledger_date)
+    except ValueError:
+        return [f"Embargo check failed for {advisory_id}: invalid Day-0 ledger date {ledger_date!r}."]
+    ref_day = today or datetime.now(timezone.utc).date()
+    unlock_date = day0 + timedelta(days=embargo_days)
+    if ref_day >= unlock_date:
+        return []
+    remaining = (unlock_date - ref_day).days
+    return [
+        f"Embargo lock blocked public disclosure of {advisory_id}: Day-0={ledger_date} "
+        f"({remaining}d remaining in {embargo_days}-day CVD window, unlocks {unlock_date.isoformat()}) "
+        "with no released fix ('Fixed in ...' / 'Patched in ...' / 'commit <hash>') "
+        "or 'Vendor-Approved Disclosure:' recorded."
+    ]
+
+
 def publish_advisory(
     preimage_path: Path,
     ledger_dir: Path,
@@ -1246,6 +1286,8 @@ def publish_advisory(
     post_events: list[str] | None = None,
     status_note: str | None = None,
     advisories_subdir: str = "advisories",
+    vendor_approved: bool = False,
+    today: _date | None = None,
 ) -> PublishedAdvisory:
     """Verify Day-0 hash, copy frozen preimage, render public Markdown, and mark ledger Published."""
     ver = verify_commitment(preimage_path, ledger_dir)
@@ -1255,6 +1297,24 @@ def publish_advisory(
     advisory = _load_json_file(preimage_path)
     adv_id = str(advisory["id"])
     post_timeline = _parse_post_events(post_events)
+    effective_status = status_note or (
+        "Published (Vendor-Approved Disclosure)" if vendor_approved else "Published"
+    )
+    rendered_md = render_markdown(
+        advisory,
+        commitment_hash=ver.actual_hash,
+        post_timeline=post_timeline,
+        status_override=effective_status,
+    )
+    embargo_errors = check_embargo_clearance(
+        adv_id,
+        str(ver.ledger_date or ""),
+        rendered_md,
+        today=today,
+        vendor_approved=vendor_approved,
+    )
+    if embargo_errors:
+        raise ValueError("; ".join(embargo_errors))
 
     pub_dir = ledger_dir / advisories_subdir
     pub_dir.mkdir(parents=True, exist_ok=True)
@@ -1262,15 +1322,7 @@ def publish_advisory(
     dst_markdown = pub_dir / f"{adv_id}.md"
 
     dst_preimage.write_bytes(preimage_path.read_bytes())
-    dst_markdown.write_text(
-        render_markdown(
-            advisory,
-            commitment_hash=ver.actual_hash,
-            post_timeline=post_timeline,
-            status_override=status_note or "Published",
-        ),
-        encoding="utf-8",
-    )
+    dst_markdown.write_text(rendered_md, encoding="utf-8")
 
     rel_md = f"{advisories_subdir}/{adv_id}.md"
     entry = record_commitment(
@@ -1379,10 +1431,29 @@ def audit_repository(repo_dir: Path, *, require_lean: bool = False) -> dict[str,
         md_path = advisories_dir / f"{adv_id}.md"
         if not md_path.exists():
             errors.append(f"Published advisory Markdown missing: {md_path.name}")
-        elif ver.actual_hash not in md_path.read_text(encoding="utf-8"):
-            errors.append(f"Published advisory {md_path.name} does not embed Day-0 SHA-3-512 hash.")
         else:
-            published_verified += 1
+            md_text = md_path.read_text(encoding="utf-8")
+            if ver.actual_hash not in md_text:
+                errors.append(f"Published advisory {md_path.name} does not embed Day-0 SHA-3-512 hash.")
+            else:
+                embargo_errs = check_embargo_clearance(adv_id, str(ver.ledger_date or ""), md_text)
+                if embargo_errs:
+                    errors.extend(embargo_errs)
+                else:
+                    published_verified += 1
+
+    pub_markdowns = sorted(advisories_dir.glob("TD-ADV-*.md")) if advisories_dir.exists() else []
+    for md_file in pub_markdowns:
+        stem_id = md_file.stem
+        if stem_id not in published_ids_in_ledger:
+            errors.append(
+                f"Embargo violation: public advisory {md_file.name} exists in advisories/ "
+                f"but {stem_id} is not marked Published in ledger.json."
+            )
+        elif stem_id not in found_pub_ids:
+            errors.append(
+                f"Public advisory {md_file.name} is missing its frozen Day-0 preimage advisories/{stem_id}.preimage.json."
+            )
 
     for eid in published_ids_in_ledger:
         if eid not in found_pub_ids:
@@ -1549,6 +1620,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--ledger-dir", type=Path, default=Path("."), help="Directory containing ledger.json, LEDGER.md, and advisories/")
     p_pub.add_argument("--event", action="append", dest="events", default=[], help="Post-commitment timeline entry 'YYYY-MM-DD: <event>' (repeatable)")
     p_pub.add_argument("--status-note", type=str, default=None, help="Published disclosure status line for rendered Markdown (default: Published)")
+    p_pub.add_argument("--vendor-approved", action="store_true", help="Explicitly mark vendor-approved early coordinated disclosure before 90 days")
     p_pub.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_audit = sub.add_parser(
@@ -1749,6 +1821,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.ledger_dir,
                 post_events=args.events,
                 status_note=args.status_note,
+                vendor_approved=args.vendor_approved,
             )
         except ValueError as exc:
             if args.as_json:
