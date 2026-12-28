@@ -6,11 +6,13 @@ import copy
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -678,6 +680,186 @@ theorem counterexample : ∃ input : Input, satisfies_preconditions input ∧ vi
                 today=_date(2027, 3, 21),
             )
             self.assertEqual(errs_90, [])
+
+    def test_preflight_target_collects_releases_disclaimers_issues_osv_and_precedents(self) -> None:
+        import sqlite3
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_repo = root / "repo"
+            (local_repo / "docs").mkdir(parents=True)
+            (local_repo / "SECURITY.md").write_text(
+                "# Security Policy\nSQL injection in ad-hoc reports is by design.\nOut of scope: test profile.\n",
+                encoding="utf-8",
+            )
+            (local_repo / "docs" / "configuration.md").write_text(
+                "# Configuration\nNote: sslmode=disable is the default for local dev; production should set sslmode=verify-full.\n",
+                encoding="utf-8",
+            )
+
+            db_path = root / "precedents.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE reports (
+                    report_id INTEGER PRIMARY KEY, program TEXT, title TEXT, link TEXT,
+                    upvotes INTEGER, bounty REAL, vuln_type TEXT
+                );
+                CREATE VIRTUAL TABLE reports_fts USING fts5(
+                    program, title, vuln_type, content='reports', content_rowid='report_id'
+                );
+                INSERT INTO reports VALUES (9001, 'Acme', 'OAuth consent replay in widget', 'hackerone.com/reports/9001', 12, 1500.0, 'Incorrect Authorization');
+                INSERT INTO reports_fts(reports_fts) VALUES('rebuild');
+                """
+            )
+            conn.close()
+
+            def fake_gh(endpoint: str, *, raw: bool = False) -> Any:
+                if raw:
+                    return None
+                if endpoint == "repos/acme/widget":
+                    return {"default_branch": "main", "html_url": "https://github.com/acme/widget"}
+                if endpoint == "repos/acme/widget/private-vulnerability-reporting":
+                    return {"enabled": True}
+                if endpoint.startswith("repos/acme/widget/releases"):
+                    return [
+                        {"tag_name": "v2.1.0-rc1", "prerelease": True, "published_at": "2026-12-20T00:00:00Z"},
+                        {"tag_name": "v2.0.0", "prerelease": False, "published_at": "2026-09-25T00:00:00Z"},
+                    ]
+                if endpoint.startswith("repos/acme/widget/security-advisories"):
+                    return [{"ghsa_id": "GHSA-aaaa-bbbb-cccc", "cve_id": "CVE-2025-0001", "summary": "Auth bypass"}]
+                if endpoint.startswith("repos/acme/widget/issues"):
+                    return [
+                        {"number": 2501, "state": "open", "title": "BUG: uploadCertificate missing verification", "html_url": "https://github.com/acme/widget/issues/2501"},
+                        {"number": 2547, "state": "open", "title": "Unauthenticated client-mgmt endpoint when scope disabled", "html_url": "https://github.com/acme/widget/issues/2547"},
+                    ]
+                if endpoint.startswith("search/issues"):
+                    return {"items": []}
+                return None
+
+            fake_osv = {"vulns": [{"id": "GHSA-aaaa-bbbb-cccc", "aliases": ["CVE-2025-0001"], "summary": "Auth bypass"}]}
+            out_path = root / "DEDUP_MANIFEST.json"
+            with mock.patch.object(td_cvd, "_github_api_get", side_effect=fake_gh), mock.patch.object(
+                td_cvd, "_osv_query", return_value=fake_osv
+            ):
+                manifest = td_cvd.preflight_target(
+                    "acme/widget",
+                    local_repo=local_repo,
+                    precedent_db=db_path,
+                    out_path=out_path,
+                )
+
+            self.assertEqual(manifest["repo"], "acme/widget")
+            self.assertEqual(manifest["latest_ga_release"], "v2.0.0")
+            self.assertTrue(manifest["private_vulnerability_reporting"])
+            self.assertEqual(len(manifest["issues_and_prs"]), 2)
+            self.assertEqual(manifest["osv_vulns"][0]["id"], "GHSA-aaaa-bbbb-cccc")
+            self.assertTrue(any("by design" in d.lower() for d in manifest["disclaimers"]))
+            self.assertEqual(len(manifest["precedents"]), 1)
+            self.assertTrue(out_path.is_file())
+
+    def test_safe_repo_test_scrubs_secrets_and_blocks_git_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # 1. Secret env vars must be stripped while safe execution works
+            prev_secret = os.environ.get("FAKE_TEST_API_TOKEN")
+            os.environ["FAKE_TEST_API_TOKEN"] = "super-secret-value"
+            try:
+                res = td_cvd.run_safe_repo_test(
+                    repo,
+                    [sys.executable, "-c", "import os, json; print(json.dumps({'tok': os.environ.get('FAKE_TEST_API_TOKEN'), 'npm': os.environ.get('NPM_CONFIG_IGNORE_SCRIPTS'), 'pip': os.environ.get('PIP_NO_INDEX')}))"],
+                )
+            finally:
+                if prev_secret is None:
+                    os.environ.pop("FAKE_TEST_API_TOKEN", None)
+                else:
+                    os.environ["FAKE_TEST_API_TOKEN"] = prev_secret
+
+            self.assertEqual(res["returncode"], 0, msg=res)
+            observed = json.loads(res["stdout"].strip())
+            self.assertIsNone(observed["tok"])
+            self.assertEqual(observed["npm"], "true")
+            self.assertEqual(observed["pip"], "1")
+
+            # 2. Executable .git/hooks/* in untrusted clone must be blocked
+            hooks_dir = repo / ".git" / "hooks"
+            hooks_dir.mkdir(parents=True)
+            hook = hooks_dir / "post-checkout"
+            hook.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+            hook.chmod(0o755)
+            blocked = td_cvd.run_safe_repo_test(repo, [sys.executable, "-c", "print('ok')"])
+            self.assertNotEqual(blocked["returncode"], 0)
+            self.assertTrue(any("executable git hook" in w.lower() for w in blocked["blocked_reasons"]))
+
+    def test_variant_sweep_parses_semgrep_json_with_metrics_off(self) -> None:
+        from unittest import mock
+
+        fake_semgrep = {
+            "results": [
+                {
+                    "check_id": "custom.missing-rbac",
+                    "path": "src/api/ScorecardApiResource.java",
+                    "start": {"line": 103},
+                    "end": {"line": 116},
+                    "extra": {"lines": "findOneWithNotFoundDetection(clientId)", "message": "Unscoped lookup"},
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            fake_proc = mock.Mock(returncode=0, stdout=json.dumps(fake_semgrep), stderr="")
+            with mock.patch("shutil.which", return_value="/opt/homebrew/bin/semgrep"), mock.patch(
+                "subprocess.run", return_value=fake_proc
+            ) as m_run:
+                res = td_cvd.run_variant_sweep(repo, pattern="findOneWithNotFoundDetection($X)", lang="java")
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["match_count"], 1)
+            self.assertEqual(res["matches"][0]["path"], "src/api/ScorecardApiResource.java")
+            called_cmd = m_run.call_args.args[0]
+            called_env = m_run.call_args.kwargs["env"]
+            self.assertIn("--metrics=off", called_cmd)
+            self.assertEqual(called_env.get("SEMGREP_SEND_METRICS"), "off")
+
+    def test_rubric_check_catches_unreleased_test_profile_dup_and_severity_inflation(self) -> None:
+        adv = make_valid_advisory(
+            id="TD-ADV-2026-992",
+            affected_version="develop @ commit abcdef1234",
+            component="src/internal/TestEndpoint.java:42 (@Profile(FineractProfiles.TEST))",
+            severity="High",
+            summary=(
+                "When configured with non-default test profile, uploadCertificate accepts external CA certs "
+                "without chain checks."
+            ),
+            root_cause="uploadCertificate in TestEndpoint.java skips chain validation under @Profile(FineractProfiles.TEST).",
+            impact="Requires non-default operator configuration to enable test profile.",
+        )
+        manifest = {
+            "repo": "acme/widget",
+            "latest_ga_release": "v2.0.0",
+            "disclaimers": ["uploadCertificate accepts external CAs by design"],
+            "issues_and_prs": [
+                {"number": 2501, "state": "open", "title": "BUG: uploadCertificate missing verification", "html_url": "https://github.com/acme/widget/issues/2501"}
+            ],
+            "ghsas": [],
+            "osv_vulns": [],
+        }
+        res = td_cvd.rubric_check_advisory(adv, preflight_manifest=manifest, strict=True)
+        self.assertFalse(res["ok"])
+        failed_checks = {f["check"] for f in res["findings"]}
+        self.assertIn("release_reachability", failed_checks)
+        self.assertIn("non_default_build_profile", failed_checks)
+        self.assertIn("prior_issue_pr_ghsa_overlap", failed_checks)
+        self.assertIn("severity_calibration", failed_checks)
+
+        clean_adv = make_valid_advisory(
+            id="TD-ADV-2026-993",
+            affected_version="v2.0.0 (<= 2.0.0)",
+            severity="Medium",
+        )
+        res_clean = td_cvd.rubric_check_advisory(clean_adv, strict=True)
+        self.assertTrue(res_clean["ok"], msg=res_clean["findings"])
 
 
 if __name__ == "__main__":
