@@ -19,9 +19,13 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import date as _date, datetime, timedelta, timezone
 from pathlib import Path
@@ -1550,6 +1554,668 @@ def evaluate_golden_corpus(golden_path: Path) -> dict[str, Any]:
     }
 
 
+_PREFLIGHT_SECURITY_ISSUE_RE = re.compile(
+    r"\b(?:security|vuln\w*|cve-\d+|cwe-\d+|bypass|unauth\w*|auth\w*|rbac|ssrf|sqli|sql injection|xss|csrf|"
+    r"traversal|rce|certificate|uploadcertificate|consent|token|jwt|oauth|oidc|idor|privilege|verification)\b",
+    re.IGNORECASE,
+)
+_DISCLAIMER_LINE_RE = re.compile(
+    r"(?:by design|not a vulnerability|out of scope|intentional|non-default|test profile|"
+    r"local dev|production deployments should|sslmode=disable|do not use.*production)",
+    re.IGNORECASE,
+)
+_SAFE_ENV_KEEP_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMPDIR",
+        "GOPATH",
+        "GOMODCACHE",
+        "GOCACHE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "JAVA_HOME",
+        "SDKROOT",
+        "USER",
+    }
+)
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL|AUTH|COOKIE|SESSION|^OP_|^BW_|^AWS_|"
+    r"^CLOUDFLARE_|^CF_|^GH_|^GITHUB_|^RESEND_|^OPENAI_|^ANTHROPIC_|^GEMINI_|^SSH_|^GPG_)",
+    re.IGNORECASE,
+)
+_RELEASE_VERSION_RE = re.compile(
+    r"(?:\bv?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.]+)?\b|\bbuild\s+\d+\b|\b(?:<=|>=|<|>)\s*v?\d+\.\d+)",
+    re.IGNORECASE,
+)
+_TEST_PROFILE_RE = re.compile(
+    r"(?:@Profile\s*\([^)]*TEST[^)]*\)|FineractProfiles\.TEST|\btestOnly\b|\bdevOnly\b|_test\.go\b|/v1/internal/)",
+    re.IGNORECASE,
+)
+_NON_DEFAULT_PRECOND_RE = re.compile(
+    r"(?:\bnon-default\b|\bwhen configured with\b|\brequires operator\b|\bdisabled by default\b|"
+    r"\boptional feature flag\b|\bopt-in configuration\b)",
+    re.IGNORECASE,
+)
+_HIGH_IMPACT_OVERRIDE_RE = re.compile(
+    r"(?:\bremote code execution\b|\bRCE\b|\badmin(?:istrator)? takeover\b|\bcross-tenant.*key\b|"
+    r"\bpre-auth(?:entication)? (?:RCE|command execution|admin)\b)",
+    re.IGNORECASE,
+)
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "missing",
+        "check",
+        "checks",
+        "endpoint",
+        "endpoints",
+        "service",
+        "handler",
+        "server",
+        "client",
+        "request",
+        "response",
+        "default",
+        "config",
+        "configuration",
+        "security",
+        "vulnerability",
+        "allows",
+        "without",
+        "through",
+        "using",
+        "should",
+        "where",
+        "when",
+        "which",
+        "their",
+        "there",
+        "these",
+        "those",
+        "after",
+        "before",
+        "other",
+        "valid",
+        "invalid",
+    }
+)
+
+
+def _github_api_get(endpoint: str, *, raw: bool = False) -> Any:
+    """Query GitHub REST API via gh CLI when available, falling back to urllib."""
+    clean_ep = endpoint.lstrip("/")
+    gh_bin = shutil.which("gh")
+    if gh_bin:
+        cmd = [gh_bin, "api", clean_ep]
+        if raw:
+            cmd.extend(["-H", "Accept: application/vnd.github.raw"])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=20)
+        if proc.returncode == 0:
+            return proc.stdout if raw else json.loads(proc.stdout)
+        return None
+
+    url = f"https://api.github.com/{clean_ep}"
+    headers = {
+        "User-Agent": "TinkeringDao-CVD-Preflight/1.0",
+        "Accept": "application/vnd.github.raw" if raw else "application/vnd.github+json",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return body if raw else json.loads(body)
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError):
+        return None
+
+
+def _osv_query(payload: dict[str, Any]) -> dict[str, Any]:
+    """Query OSV.dev public vulnerability database."""
+    req = urllib.request.Request(
+        "https://api.osv.dev/v1/query",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "TinkeringDao-CVD-Preflight/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError):
+        return {}
+
+
+def _extract_disclaimer_lines(text: str) -> list[str]:
+    out: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or len(line) > 300:
+            continue
+        if _DISCLAIMER_LINE_RE.search(line):
+            out.append(line)
+    return out
+
+
+def _query_local_precedents(db_path: Path, terms: list[str], limit: int = 10) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    tokens = [t for term in terms for t in re.findall(r"[A-Za-z0-9_]+", term) if len(t) >= 3]
+    if not tokens:
+        return []
+    fts_expr = " OR ".join(f'"{tok}"' for tok in dict.fromkeys(tokens))
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT r.report_id, r.program, r.title, r.link, r.upvotes, r.bounty, r.vuln_type "
+            "FROM reports_fts JOIN reports r ON r.report_id = reports_fts.rowid "
+            "WHERE reports_fts MATCH ? ORDER BY r.bounty DESC, r.upvotes DESC LIMIT ?",
+            (fts_expr, limit),
+        ).fetchall()
+        conn.close()
+        return [
+            {
+                "report_id": int(r["report_id"]),
+                "program": r["program"],
+                "title": r["title"],
+                "link": r["link"],
+                "upvotes": int(r["upvotes"]),
+                "bounty": float(r["bounty"]),
+                "vuln_type": r["vuln_type"],
+            }
+            for r in rows
+        ]
+    except sqlite3.Error:
+        return []
+
+
+def preflight_target(
+    repo: str,
+    *,
+    local_repo: Path | None = None,
+    precedent_db: Path | None = None,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """Build a pre-audit deduplication, threat-model, and release-eligibility manifest for owner/repo."""
+    norm_repo = repo.strip().strip("/")
+    if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", norm_repo):
+        raise ValueError(f"Expected GitHub repo slug 'owner/repo', got: {repo!r}")
+    owner, repo_name = norm_repo.split("/", 1)
+
+    repo_meta = _github_api_get(f"repos/{norm_repo}") or {}
+    pvr_meta = _github_api_get(f"repos/{norm_repo}/private-vulnerability-reporting") or {}
+    releases_raw = _github_api_get(f"repos/{norm_repo}/releases?per_page=10") or []
+    releases = [
+        {
+            "tag_name": str(r.get("tag_name") or ""),
+            "prerelease": bool(r.get("prerelease", False)),
+            "published_at": str(r.get("published_at") or ""),
+            "target_commitish": str(r.get("target_commitish") or ""),
+        }
+        for r in releases_raw
+        if isinstance(r, dict)
+    ]
+    ga_releases = [r for r in releases if not r["prerelease"] and r["tag_name"]]
+    latest_ga = ga_releases[0]["tag_name"] if ga_releases else None
+
+    disclaimers: list[str] = []
+    security_docs: list[str] = []
+    for doc_repo, doc_path in (
+        (norm_repo, "SECURITY.md"),
+        (norm_repo, ".github/SECURITY.md"),
+        (f"{owner}/.github", "SECURITY.md"),
+    ):
+        txt = _github_api_get(f"repos/{doc_repo}/contents/{doc_path}", raw=True)
+        if isinstance(txt, str) and txt.strip():
+            security_docs.append(f"{doc_repo}/{doc_path}")
+            disclaimers.extend(_extract_disclaimer_lines(txt))
+
+    if local_repo is not None and local_repo.is_dir():
+        local_candidates = list(local_repo.glob("SECURITY*.md"))
+        docs_dir = local_repo / "docs"
+        if docs_dir.is_dir():
+            local_candidates.extend(docs_dir.glob("*security*.md"))
+            local_candidates.extend(docs_dir.glob("configuration*.md"))
+        for doc_file in local_candidates[:12]:
+            if doc_file.is_file():
+                try:
+                    txt = doc_file.read_text(encoding="utf-8", errors="replace")
+                    security_docs.append(str(doc_file.relative_to(local_repo)))
+                    disclaimers.extend(_extract_disclaimer_lines(txt))
+                except OSError:
+                    pass
+    disclaimers = list(dict.fromkeys(disclaimers))[:40]
+
+    ghsas_raw = _github_api_get(f"repos/{norm_repo}/security-advisories?per_page=50") or []
+    ghsas = [
+        {
+            "ghsa_id": str(g.get("ghsa_id") or ""),
+            "cve_id": g.get("cve_id"),
+            "state": str(g.get("state") or ""),
+            "summary": str(g.get("summary") or ""),
+        }
+        for g in ghsas_raw
+        if isinstance(g, dict)
+    ]
+
+    issues_by_num: dict[int, dict[str, Any]] = {}
+    recent_issues = _github_api_get(f"repos/{norm_repo}/issues?state=all&per_page=100") or []
+    for item in recent_issues if isinstance(recent_issues, list) else []:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "")
+        if _PREFLIGHT_SECURITY_ISSUE_RE.search(title):
+            num = int(item.get("number") or 0)
+            issues_by_num[num] = {
+                "number": num,
+                "state": str(item.get("state") or ""),
+                "is_pr": "pull_request" in item,
+                "title": title,
+                "html_url": str(item.get("html_url") or ""),
+            }
+    q = urllib.parse.quote(f"repo:{norm_repo} CWE OR security OR vulnerability OR bypass")
+    search_res = _github_api_get(f"search/issues?q={q}&per_page=30") or {}
+    for item in (search_res.get("items") or []) if isinstance(search_res, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        num = int(item.get("number") or 0)
+        issues_by_num[num] = {
+            "number": num,
+            "state": str(item.get("state") or ""),
+            "is_pr": "pull_request" in item,
+            "title": str(item.get("title") or ""),
+            "html_url": str(item.get("html_url") or ""),
+        }
+    issues_and_prs = sorted(issues_by_num.values(), key=lambda x: -x["number"])
+
+    osv_raw = _osv_query({"package": {"name": f"github.com/{norm_repo}"}})
+    osv_vulns = [
+        {
+            "id": str(v.get("id") or ""),
+            "aliases": list(v.get("aliases") or []),
+            "summary": str(v.get("summary") or ""),
+        }
+        for v in (osv_raw.get("vulns") or [])
+        if isinstance(v, dict)
+    ]
+
+    db_candidate = precedent_db
+    if db_candidate is None:
+        env_db = os.environ.get("TD_CVD_PRECEDENT_DB", "").strip()
+        db_candidate = (
+            Path(env_db).expanduser()
+            if env_db
+            else Path.home() / ".local" / "share" / "bounty-precedent" / "precedents.sqlite3"
+        )
+    precedents = _query_local_precedents(db_candidate, [owner, repo_name], limit=10)
+
+    manifest: dict[str, Any] = {
+        "schema_version": "1.0",
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "repo": norm_repo,
+        "default_branch": repo_meta.get("default_branch"),
+        "private_vulnerability_reporting": bool(pvr_meta.get("enabled", False)),
+        "latest_ga_release": latest_ga,
+        "releases": releases,
+        "security_docs": list(dict.fromkeys(security_docs)),
+        "disclaimers": disclaimers,
+        "ghsas": ghsas,
+        "issues_and_prs": issues_and_prs,
+        "osv_vulns": osv_vulns,
+        "precedents": precedents,
+    }
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest
+
+
+def _scrubbed_safe_env(ephemeral_home: str) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _SAFE_ENV_KEEP_KEYS and not _SECRET_ENV_KEY_RE.search(k):
+            clean[k] = v
+    clean["HOME"] = ephemeral_home
+    clean["XDG_CONFIG_HOME"] = str(Path(ephemeral_home) / ".config")
+    clean["NPM_CONFIG_IGNORE_SCRIPTS"] = "true"
+    clean["PIP_NO_INDEX"] = "1"
+    clean["GOTOOLCHAIN"] = "local"
+    clean["SEMGREP_SEND_METRICS"] = "off"
+    clean["DO_NOT_TRACK"] = "1"
+    return clean
+
+
+def _inspect_untrusted_repo_hooks(repo_dir: Path) -> tuple[list[str], list[str]]:
+    """Return (blocked_reasons, warnings) for active git hooks or risky build/install scripts."""
+    blocked: list[str] = []
+    warnings: list[str] = []
+    hooks_dir = repo_dir / ".git" / "hooks"
+    if hooks_dir.is_dir():
+        for hook in sorted(hooks_dir.iterdir()):
+            if hook.is_file() and not hook.name.endswith(".sample") and os.access(hook, os.X_OK):
+                blocked.append(f"Executable git hook present in untrusted repo: .git/hooks/{hook.name}")
+
+    pkg_json = repo_dir / "package.json"
+    if pkg_json.is_file():
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+            scripts = pkg.get("scripts") or {}
+            for hook_name in ("preinstall", "install", "postinstall", "prepare"):
+                if hook_name in scripts:
+                    warnings.append(f"package.json defines lifecycle script '{hook_name}' (NPM_CONFIG_IGNORE_SCRIPTS=true enforced)")
+        except json.JSONDecodeError:
+            warnings.append("package.json could not be parsed")
+
+    makefile = repo_dir / "Makefile"
+    if makefile.is_file():
+        try:
+            mk_txt = makefile.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"\b(?:curl|wget)\b.*\|\s*(?:sh|bash)\b", mk_txt):
+                warnings.append("Makefile contains piped curl/wget shell pattern")
+        except OSError:
+            pass
+    return blocked, warnings
+
+
+def run_safe_repo_test(
+    repo_dir: Path,
+    command: list[str],
+    *,
+    run_guarddog: bool = False,
+    timeout_sec: float = 300.0,
+) -> dict[str, Any]:
+    """Execute a verification test command inside an untrusted repo with scrubbed env and hook checks."""
+    repo = Path(repo_dir).resolve()
+    if not repo.is_dir():
+        raise ValueError(f"Target repo directory does not exist: {repo}")
+    if not command:
+        raise ValueError("Test command must be non-empty")
+
+    blocked, warnings = _inspect_untrusted_repo_hooks(repo)
+    guarddog_findings: list[dict[str, Any]] = []
+    if run_guarddog:
+        gd_bin = shutil.which("guarddog")
+        if not gd_bin:
+            warnings.append("guarddog not found on PATH; skipping package heuristic scan")
+        else:
+            for eco, manifest in (("npm", "package.json"), ("pypi", "requirements.txt")):
+                mpath = repo / manifest
+                if mpath.is_file():
+                    proc = subprocess.run(
+                        [gd_bin, eco, "verify", str(mpath), "--output-format=json"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=60,
+                    )
+                    guarddog_findings.append(
+                        {"ecosystem": eco, "manifest": manifest, "returncode": proc.returncode, "stdout": proc.stdout[:2000]}
+                    )
+
+    if blocked:
+        return {
+            "ok": False,
+            "returncode": 2,
+            "blocked_reasons": blocked,
+            "warnings": warnings,
+            "guarddog": guarddog_findings,
+            "stdout": "",
+            "stderr": "",
+        }
+
+    with tempfile.TemporaryDirectory(prefix="td-cvd-safe-home-") as tmp_home:
+        env = _scrubbed_safe_env(tmp_home)
+        proc = subprocess.run(
+            command,
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
+        )
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "blocked_reasons": [],
+        "warnings": warnings,
+        "guarddog": guarddog_findings,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+    }
+
+
+def run_variant_sweep(
+    repo_dir: Path,
+    *,
+    rule_path: Path | None = None,
+    pattern: str | None = None,
+    lang: str | None = None,
+    timeout_sec: float = 120.0,
+) -> dict[str, Any]:
+    """Run a telemetry-disabled Semgrep AST variant sweep across a repository."""
+    repo = Path(repo_dir).resolve()
+    if not repo.is_dir():
+        raise ValueError(f"Repository directory does not exist: {repo}")
+    if rule_path is None and not (pattern and lang):
+        raise ValueError("Provide either --rule <file.yaml> or both --pattern and --lang")
+
+    semgrep_bin = shutil.which("semgrep")
+    if not semgrep_bin:
+        raise FileNotFoundError("semgrep binary not found on PATH")
+
+    cmd = [
+        semgrep_bin,
+        "scan",
+        "--metrics=off",
+        "--json",
+        "--quiet",
+        "--exclude",
+        "vendor",
+        "--exclude",
+        "node_modules",
+        "--exclude",
+        ".git",
+    ]
+    if rule_path is not None:
+        cmd.extend(["--config", str(rule_path)])
+    else:
+        cmd.extend(["--pattern", str(pattern), "--lang", str(lang)])
+    cmd.append(str(repo))
+
+    env = dict(os.environ)
+    env["SEMGREP_SEND_METRICS"] = "off"
+    env["DO_NOT_TRACK"] = "1"
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False, timeout=timeout_sec)
+    if proc.returncode not in (0, 1):
+        return {
+            "ok": False,
+            "returncode": proc.returncode,
+            "match_count": 0,
+            "matches": [],
+            "stderr": proc.stderr.strip(),
+        }
+
+    parsed = json.loads(proc.stdout or "{}")
+    matches = []
+    for item in parsed.get("results") or []:
+        extra = item.get("extra") or {}
+        matches.append(
+            {
+                "check_id": str(item.get("check_id") or ""),
+                "path": str(item.get("path") or ""),
+                "start_line": int((item.get("start") or {}).get("line") or 0),
+                "end_line": int((item.get("end") or {}).get("line") or 0),
+                "message": str(extra.get("message") or ""),
+                "snippet": str(extra.get("lines") or "").strip(),
+            }
+        )
+    return {
+        "ok": True,
+        "returncode": proc.returncode,
+        "match_count": len(matches),
+        "matches": matches,
+        "stderr": proc.stderr.strip(),
+    }
+
+
+def _extract_meaningful_tokens(text: str) -> set[str]:
+    return {
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z][A-Za-z0-9_]{3,}", text or "")
+        if tok.lower() not in _STOPWORDS
+    }
+
+
+def _extract_strong_identifiers(text: str) -> set[str]:
+    """Extract camelCase or snake_case symbol/endpoint identifiers (e.g. uploadCertificate, client_mgmt)."""
+    camel = re.findall(r"\b[a-z][a-z0-9]*[A-Z][A-Za-z0-9]+\b", text or "")
+    snake = re.findall(r"\b[a-z][a-z0-9]*_[a-z0-9_]{3,}\b", text or "")
+    return {tok.lower() for tok in (*camel, *snake) if len(tok) >= 8}
+
+
+def _tokens_match_candidate(adv_tokens: set[str], adv_strong: set[str], candidate_text: str) -> list[str]:
+    cand_tokens = _extract_meaningful_tokens(candidate_text)
+    overlap = sorted(adv_tokens & cand_tokens)
+    if len(overlap) >= 2:
+        return overlap
+    strong_overlap = sorted(adv_strong & (cand_tokens | _extract_strong_identifiers(candidate_text)))
+    return strong_overlap
+
+
+def rubric_check_advisory(
+    advisory: dict[str, Any],
+    *,
+    preflight_manifest: dict[str, Any] | None = None,
+    repo_dir: Path | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Run the deterministic 5-point skeptical CNA / maintainer triage rubric against an advisory preimage."""
+    findings: list[dict[str, Any]] = []
+    val = validate_advisory(advisory)
+    for err in val.errors:
+        findings.append({"check": "schema_and_opsec", "level": "error", "message": err})
+
+    tier = str(advisory.get("tier") or "")
+    severity = str(advisory.get("severity") or "")
+    affected = str(advisory.get("affected_version") or "")
+    component = str(advisory.get("component") or "")
+    summary = str(advisory.get("summary") or "")
+    root_cause = str(advisory.get("root_cause") or "")
+    repro = str(advisory.get("reproduction") or "")
+    impact = str(advisory.get("impact") or "")
+    combined = "\n".join([component, summary, root_cause, repro, impact])
+
+    # 1. GA Release Reachability
+    if tier == VALID_TIERS[0] and not _RELEASE_VERSION_RE.search(affected):
+        findings.append(
+            {
+                "check": "release_reachability",
+                "level": "error" if strict else "warn",
+                "message": (
+                    f"Tier 1 affected_version {affected!r} names no released version tag/range; "
+                    "CNAs generally reject unreleased branch-only bugs."
+                ),
+            }
+        )
+
+    # 2. Non-Default / Test-Only Build Profile
+    test_hits: list[str] = []
+    if _TEST_PROFILE_RE.search(combined):
+        test_hits.append("advisory text references a test/dev-only profile or internal test route")
+    if repo_dir is not None and repo_dir.is_dir():
+        artifact_name = str((advisory.get("artifact") or {}).get("name") or "")
+        if artifact_name:
+            cand = repo_dir / artifact_name
+            if cand.is_file():
+                try:
+                    src = cand.read_text(encoding="utf-8", errors="replace")
+                    if _TEST_PROFILE_RE.search(src):
+                        test_hits.append(f"{artifact_name} contains a test/dev profile marker")
+                except OSError:
+                    pass
+    if test_hits:
+        findings.append(
+            {
+                "check": "non_default_build_profile",
+                "level": "error" if strict else "warn",
+                "message": "; ".join(test_hits),
+            }
+        )
+
+    # 3. Documented / Disclaimed By-Design Check
+    adv_id_text = f"{advisory.get('title', '')} {component} {root_cause}"
+    adv_tokens = _extract_meaningful_tokens(adv_id_text)
+    adv_strong = _extract_strong_identifiers(adv_id_text)
+    if preflight_manifest:
+        for disc in preflight_manifest.get("disclaimers") or []:
+            overlap = _tokens_match_candidate(adv_tokens, adv_strong, str(disc))
+            if overlap:
+                findings.append(
+                    {
+                        "check": "documented_or_disclaimed",
+                        "level": "warn",
+                        "message": f"Overlaps documented disclaimer ({', '.join(overlap[:5])}): {str(disc)[:160]}",
+                    }
+                )
+                break
+
+        # 4. Prior Issue / PR / GHSA / OSV Overlap
+        candidates: list[str] = []
+        for issue in preflight_manifest.get("issues_and_prs") or []:
+            ititle = str(issue.get("title") or "")
+            overlap = _tokens_match_candidate(adv_tokens, adv_strong, ititle)
+            if overlap:
+                candidates.append(f"#{issue.get('number')} ({issue.get('state')}): {ititle} [overlap: {', '.join(overlap[:4])}]")
+        for ghsa in preflight_manifest.get("ghsas") or []:
+            gsummary = str(ghsa.get("summary") or "")
+            overlap = _tokens_match_candidate(adv_tokens, adv_strong, gsummary)
+            if overlap:
+                candidates.append(f"{ghsa.get('ghsa_id')}: {gsummary} [overlap: {', '.join(overlap[:4])}]")
+        for osv in preflight_manifest.get("osv_vulns") or []:
+            osummary = str(osv.get("summary") or "")
+            overlap = _tokens_match_candidate(adv_tokens, adv_strong, osummary)
+            if overlap:
+                candidates.append(f"{osv.get('id')}: {osummary} [overlap: {', '.join(overlap[:4])}]")
+        if candidates:
+            findings.append(
+                {
+                    "check": "prior_issue_pr_ghsa_overlap",
+                    "level": "error" if strict else "warn",
+                    "message": "Potential duplicate overlap: " + " | ".join(candidates[:3]),
+                }
+            )
+
+    # 5. Severity Calibration vs Non-Default Preconditions
+    if severity in ("Critical", "High") and _NON_DEFAULT_PRECOND_RE.search(combined) and not _HIGH_IMPACT_OVERRIDE_RE.search(combined):
+        findings.append(
+            {
+                "check": "severity_calibration",
+                "level": "error" if strict else "warn",
+                "message": (
+                    f"Severity {severity!r} paired with non-default operator configuration precondition "
+                    "without RCE/admin-takeover/cross-tenant-key impact; verify CVSS calibration."
+                ),
+            }
+        )
+
+    errors = [f for f in findings if f["level"] == "error"]
+    warnings = [f for f in findings if f["level"] == "warn"]
+    return {
+        "ok": len(errors) == 0,
+        "advisory_id": advisory.get("id"),
+        "strict": strict,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "findings": findings,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="td-cvd",
@@ -1637,6 +2303,45 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument("golden_jsonl", type=Path, help="Path to evals/cve_golden_cases.jsonl")
     p_eval.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_pre = sub.add_parser(
+        "preflight",
+        help="Collect releases, SECURITY.md disclaimers, prior Issues/PRs/GHSAs, OSV entries, and local precedents.",
+    )
+    p_pre.add_argument("repo", type=str, help="GitHub repository slug 'owner/repo'")
+    p_pre.add_argument("--local-repo", type=Path, default=None, help="Optional local repository checkout path")
+    p_pre.add_argument("--precedent-db", type=Path, default=None, help="Optional local SQLite FTS5 precedent database path")
+    p_pre.add_argument("--out", type=Path, default=None, help="Optional output path for DEDUP_MANIFEST.json")
+    p_pre.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_safe = sub.add_parser(
+        "safe-test",
+        help="Run a local verification test command inside an untrusted repo with scrubbed environment and hook checks.",
+    )
+    p_safe.add_argument("repo_dir", type=Path, help="Path to untrusted repository checkout")
+    p_safe.add_argument("--guarddog", action="store_true", help="Run GuardDog package manifest verification when installed")
+    p_safe.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    p_safe.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (precede with --)")
+
+    p_var = sub.add_parser(
+        "variant-sweep",
+        help="Run a telemetry-disabled Semgrep AST variant sweep across a repository.",
+    )
+    p_var.add_argument("repo_dir", type=Path, help="Path to repository checkout")
+    p_var.add_argument("--rule", type=Path, default=None, help="Path to Semgrep YAML rule file")
+    p_var.add_argument("--pattern", type=str, default=None, help="Inline Semgrep pattern")
+    p_var.add_argument("--lang", type=str, default=None, help="Target language for inline --pattern")
+    p_var.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_rub = sub.add_parser(
+        "rubric-check",
+        help="Run the 5-point skeptical CNA / maintainer triage rubric against an advisory preimage.",
+    )
+    p_rub.add_argument("preimage", type=Path, help="Path to TD-ADV-YYYY-NNN.preimage.json")
+    p_rub.add_argument("--preflight", type=Path, default=None, help="Optional DEDUP_MANIFEST.json from td-cvd preflight")
+    p_rub.add_argument("--repo-dir", type=Path, default=None, help="Optional local target repository checkout")
+    p_rub.add_argument("--strict", action="store_true", help="Treat rubric findings as blocking errors")
+    p_rub.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     return parser
 
@@ -1871,6 +2576,73 @@ def main(argv: list[str] | None = None) -> int:
             for f in rep["failures"]:
                 print(f"  - {f['id']}: {f}")
         return 0 if rep["ok"] else 1
+
+    if args.command == "preflight":
+        manifest = preflight_target(
+            args.repo,
+            local_repo=args.local_repo,
+            precedent_db=args.precedent_db,
+            out_path=args.out,
+        )
+        if args.as_json:
+            print(json.dumps(manifest, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"PREFLIGHT {manifest['repo']}: GA={manifest['latest_ga_release']} "
+                f"PVR={manifest['private_vulnerability_reporting']} "
+                f"Issues/PRs={len(manifest['issues_and_prs'])} GHSAs={len(manifest['ghsas'])} "
+                f"OSV={len(manifest['osv_vulns'])} Disclaimers={len(manifest['disclaimers'])} "
+                f"Precedents={len(manifest['precedents'])}"
+            )
+        return 0
+
+    if args.command == "safe-test":
+        cmd = list(args.cmd)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        res = run_safe_repo_test(args.repo_dir, cmd, run_guarddog=args.guarddog)
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            if res["blocked_reasons"]:
+                for b in res["blocked_reasons"]:
+                    print(f"BLOCKED: {b}", file=sys.stderr)
+            if res["stdout"]:
+                sys.stdout.write(res["stdout"])
+            if res["stderr"]:
+                sys.stderr.write(res["stderr"])
+        return int(res["returncode"])
+
+    if args.command == "variant-sweep":
+        res = run_variant_sweep(args.repo_dir, rule_path=args.rule, pattern=args.pattern, lang=args.lang)
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"VARIANT SWEEP: {res['match_count']} match(es)")
+            for m in res["matches"]:
+                print(f"  - {m['path']}:{m['start_line']}-{m['end_line']} [{m['check_id']}] {m['snippet']}")
+        return 0 if res["ok"] else 1
+
+    if args.command == "rubric-check":
+        advisory = _load_json_file(args.preimage)
+        manifest = _load_json_file(args.preflight) if args.preflight is not None else None
+        res = rubric_check_advisory(
+            advisory,
+            preflight_manifest=manifest,
+            repo_dir=args.repo_dir,
+            strict=args.strict,
+        )
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        elif res["ok"]:
+            print(f"RUBRIC PASS: {res['advisory_id']} ({res['warning_count']} warning(s))")
+            for f in res["findings"]:
+                print(f"  [{f['level'].upper()}] {f['check']}: {f['message']}")
+        else:
+            print(f"RUBRIC FAIL: {res['advisory_id']} ({res['error_count']} error(s), {res['warning_count']} warning(s))")
+            for f in res["findings"]:
+                print(f"  [{f['level'].upper()}] {f['check']}: {f['message']}")
+        return 0 if res["ok"] else 1
 
     return 2
 
