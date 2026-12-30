@@ -282,6 +282,14 @@
       "status": "Disclosed Privately",
       "preimage_format": "canonical-json-v1",
       "published_path": null
+    },
+    {
+      "id": "TD-ADV-2026-036",
+      "date": "2026-12-30",
+      "sha3_512": "b71932f86b2f6e410dcbdafa4c4a54968478f7270acade72f9e19fe39b72db296f36b86c8fca1ed5bf2264b02ba980a8eaa9be82afc8b527ca76628fe0fdb1f0",
+      "status": "Disclosed Privately",
+      "preimage_format": "canonical-json-v1",
+      "published_path": null
     }
   ]
 }
